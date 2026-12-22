@@ -42,7 +42,15 @@ def format_tables(text):
 	out = []
 	i = 0
 	n = len(lines)
+	fenced = False
 	while i < n:
+		# Leave program code alone: it must stay exactly as written.
+		if lines[i].lstrip().startswith("```"):
+			fenced = not fenced
+		if fenced:
+			out.append(lines[i])
+			i += 1
+			continue
 		# A table is: a header row, a separator row, then >=1 data rows.
 		if (i + 1 < n and "|" in lines[i] and _is_separator(lines[i + 1])
 				and not _is_separator(lines[i])):
@@ -65,9 +73,9 @@ def format_tables(text):
 
 def _render_table(header, rows):
 	"""Render a header + rows as readable labeled blocks."""
-	ncol = len(header)
 	blocks = []
 	for idx, row in enumerate(rows, 1):
+		ncol = max(len(header), len(row))
 		cells = (row + [""] * ncol)[:ncol]
 		parts = []
 		for c in range(ncol):

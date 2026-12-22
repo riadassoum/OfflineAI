@@ -47,8 +47,12 @@ def decode_to_array(path):
 		return None, "native decoder unavailable"
 	try:
 		# Decode and resample to 16 kHz mono signed-16 in one step.
-		decoded = miniaudio.decode_file(
-			path, output_format=miniaudio.SampleFormat.SIGNED16,
+		# The data is read here because the library opens files through the
+		# Windows ANSI code page and cannot find names such as "\u062f\u0631\u0633.mp3".
+		with open(path, "rb") as f:
+			data = f.read()
+		decoded = miniaudio.decode(
+			data, output_format=miniaudio.SampleFormat.SIGNED16,
 			nchannels=1, sample_rate=WHISPER_RATE)
 		# decoded.samples is an array of int16; convert to float32 [-1, 1].
 		arr = np.asarray(decoded.samples, dtype=np.int16).astype(np.float32) / 32768.0

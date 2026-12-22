@@ -27,8 +27,11 @@ def describe_contents(items):
 def create_backup(dest_zip, config_json_path, history_path, voice_profiles_dir):
 	"""Write a backup zip containing config, chat history, and voice samples.
 	Returns (ok, err)."""
+	tmp = str(dest_zip) + ".tmp"
 	try:
-		with zipfile.ZipFile(dest_zip, "w", zipfile.ZIP_DEFLATED) as z:
+		# Written beside the target first: a failed backup must not destroy the
+		# good one it was going to replace.
+		with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
 			manifest = {
 				"version": BACKUP_VERSION,
 				"created": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -50,9 +53,14 @@ def create_backup(dest_zip, config_json_path, history_path, voice_profiles_dir):
 						z.write(full, "voice_profiles/" + name)
 				manifest["contents"].append("voice_profiles")
 			z.writestr(MANIFEST_NAME, json.dumps(manifest, indent=2))
+		os.replace(tmp, dest_zip)
 		return True, None
 	except Exception as e:
 		log.error("offlineAI backup: create failed: %s" % e)
+		try:
+			os.remove(tmp)
+		except OSError:
+			pass
 		return False, str(e)
 
 
@@ -80,10 +88,20 @@ def _safe_members(z):
 	"""Yield only members with safe (non-traversing) paths."""
 	for info in z.infolist():
 		name = info.filename
-		if name.startswith("/") or ".." in name.replace("\\", "/").split("/"):
+		if name.startswith("/") or ":" in name or ".." in name.replace("\\", "/").split("/"):
 			log.warning("offlineAI backup: skipping unsafe path %s" % name)
 			continue
 		yield info
+
+
+def _write_file(path, data):
+	d = os.path.dirname(os.path.abspath(path))
+	if not os.path.isdir(d):
+		os.makedirs(d)
+	tmp = path + ".tmp"
+	with open(tmp, "wb") as f:
+		f.write(data)
+	os.replace(tmp, path)
 
 
 def _relocate(data, config_json_path, voice_profiles_dir):
@@ -132,6 +150,7 @@ def restore_backup(src_zip, config_json_path, history_path, voice_profiles_dir,
 	if err:
 		return None, err
 	restored = []
+	pending = []   # (item, path, data), written only once everything was read
 	try:
 		with zipfile.ZipFile(src_zip, "r") as z:
 			members = list(_safe_members(z))
@@ -141,44 +160,41 @@ def restore_backup(src_zip, config_json_path, history_path, voice_profiles_dir,
 			if "config/offlineAI_config.json" in names:
 				if overwrite or not os.path.isfile(config_json_path):
 					data = z.read("config/offlineAI_config.json")
+					if not isinstance(json.loads(data.decode("utf-8")), dict):
+						return None, _("The backup is damaged. Nothing was changed.")
 					data = _relocate(data, config_json_path, voice_profiles_dir)
-					os.makedirs(os.path.dirname(os.path.abspath(config_json_path)), exist_ok=True)
-					tmp = config_json_path + ".tmp"
-					with open(tmp, "wb") as f:
-						f.write(data)
-					os.replace(tmp, config_json_path)
-					restored.append("config")
+					pending.append(("config", config_json_path, data))
 
 			# History.
 			if "history/chat_history.json" in names and history_path:
 				if overwrite or not os.path.isfile(history_path):
-					d = os.path.dirname(history_path)
-					if d and not os.path.isdir(d):
-						os.makedirs(d)
-					with open(history_path, "wb") as f:
-						f.write(z.read("history/chat_history.json"))
-					restored.append("history")
+					data = z.read("history/chat_history.json")
+					hist = json.loads(data.decode("utf-8"))
+					if not (isinstance(hist, dict)
+							and isinstance(hist.get("sessions"), list)):
+						return None, _("The backup is damaged. Nothing was changed.")
+					pending.append(("history", history_path, data))
 
 			# Voice profiles.
 			vp_members = [m for m in members
 			              if m.filename.startswith("voice_profiles/")
 			              and not m.filename.endswith("/")]
 			if vp_members and voice_profiles_dir:
-				if not os.path.isdir(voice_profiles_dir):
-					os.makedirs(voice_profiles_dir)
-				wrote_any = False
 				for m in vp_members:
 					base = os.path.basename(m.filename)
 					if not base:
 						continue
 					dest = os.path.join(voice_profiles_dir, base)
 					if overwrite or not os.path.isfile(dest):
-						with open(dest, "wb") as f:
-							f.write(z.read(m.filename))
-						wrote_any = True
-				if wrote_any:
-					restored.append("voice_profiles")
+						pending.append(("voice_profiles", dest, z.read(m.filename)))
+		for item, path, data in pending:
+			_write_file(path, data)
+			if item not in restored:
+				restored.append(item)
 		return restored, None
+	except (zipfile.BadZipFile, ValueError) as e:
+		log.error("offlineAI backup: damaged backup: %s" % e)
+		return None, _("The backup is damaged. Nothing was changed.")
 	except Exception as e:
 		log.error("offlineAI backup: restore failed: %s" % e)
 		return None, str(e)

@@ -41,8 +41,9 @@ def onInstall():
 			s["n_threads"] = 0   # the developer's CPU, not the user's choice
 		if not os.path.isdir(destDir):
 			os.makedirs(destDir)
-		with open(dest, "w", encoding="utf-8") as f:
+		with open(dest + ".tmp", "w", encoding="utf-8") as f:
 			json.dump(cfg, f, ensure_ascii=False, indent=2)
+		os.replace(dest + ".tmp", dest)
 		log.info("offlineAI: settings from the previous version were kept")
 	except Exception as e:
 		log.warning("offlineAI: could not carry settings over: %s" % e)

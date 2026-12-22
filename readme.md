@@ -24,7 +24,7 @@ The add-on is built for screen reader users of every language. It follows the la
 
 1. Open the NVDA menu, Tools, **Offline AI...**.
 2. Choose a model in the Model list. Each entry says how big the download is and how much memory it needs. If you are unsure, start with a small one (0.5B to 2B); for languages other than English, the entries in the **Multilingual** category are the best choice, and "Gemma 3 4B" is a good all-rounder.
-3. Press **Download model**. A progress window reports percentage, speed and time remaining, and announces every ten percent. If you cancel or the connection drops, press Download again to resume when the server supports it.
+3. Press **Download model**. A progress window reports percentage, speed and time remaining, and announces every ten percent. If you cancel or the connection drops, press Download again to resume when the server supports it. The download goes on if you close the window you started it from.
 4. Type a question in **Your query** and press **Send**.
 
 No keys are assigned by default, so nothing can conflict with your other add-ons. Assign the ones you want in NVDA menu, Preferences, Input Gestures, under the **Offline AI** category. The **Quick Launcher** command is a good first one: it opens a searchable list of everything the add-on can do.
@@ -42,10 +42,10 @@ No keys are assigned by default, so nothing can conflict with your other add-ons
 ## The chat window
 
 * **Model** and **Download model / Delete model file.** Deleting removes the file from the models folder to free disk space; you can download it again at any time. Models you added yourself can also be removed from the list.
-* **Persona / preset.** Ready-made system prompts, including a translator into your language and "Answer in my language". "Custom..." saves your current system prompt as a new preset.
+* **Persona / preset.** Ready-made system prompts, including a translator into your language and "Answer in my language". A prompt you wrote yourself is kept while you try the presets: "Custom..." brings it back and offers to save it as a new preset.
 * **Settings...** Generation options: system prompt, temperature, top-p, top-k, min-p, repeat penalty, answer length, context size, threads, batch size, seed, flash attention, memory locking and memory-mapping, streaming, the working tone, how reasoning ("think") blocks of models like DeepSeek-R1 are handled, how quick actions deliver their result, custom actions, backup and restore, and a speed benchmark.
 * **Models folder...** Where downloads are stored (by default `Documents\offlineAI_models`).
-* **Add custom GGUF..., Search HuggingFace..., Refresh catalog.** Ways to add models. For models added this way the prompt format defaults to "auto", which uses the chat template stored in the model file.
+* **Add custom GGUF..., Search HuggingFace..., Refresh catalog.** Ways to add models. For models added by hand the prompt format defaults to "auto", which uses the chat template stored in the model file. A context window of 0 means the size chosen in Settings. "Refresh catalog" asks for the address of a models list, where you can also correct or clear it.
 * **Attach context file...** Attach any text-based file to talk about: documents, logs, data, and source code in any common programming language. Files in UTF-8, UTF-16 or your system's own encoding are read correctly. If a file is longer than the model's context, the first part is used and you are told.
 * **Copy code block...** Copies just the code from the latest answer.
 * **Chat history..., Export chat..., New chat.** Conversations are saved automatically.
@@ -93,7 +93,7 @@ Open NVDA menu, Tools, **Offline AI - Transcribe speech...**.
 2. Choose the spoken language, or leave it on automatic.
 3. Press **Open audio/video file(s)...**.
    * One file: press **Transcribe**. The transcript appears in the box. Press Space or Enter on any part of it to hear that part of the recording; select text first to hear exactly that range. Save it as TXT, SRT or VTT.
-   * Several files: press **Transcribe**, choose the output format, and a transcript file is written next to each original with the same name. The box lists each file as it is done and reports any that were skipped, with the reason. The **Batch transcribe to files...** button does the same in one step.
+   * Several files: press **Transcribe**, choose the output format, and a transcript file is written next to each original with the same name. Existing files are never overwritten: if the name is taken, a number is added. The box lists each file as it is done and reports any that were skipped, with the reason. The **Batch transcribe to files...** button does the same in one step.
 4. **Translate to English while transcribing** makes Whisper produce English text directly.
 
 MP3, FLAC, OGG and WAV work out of the box. M4A, AAC, WMA, Opus and video files need FFmpeg installed and on the PATH; you are told when a file needs it.

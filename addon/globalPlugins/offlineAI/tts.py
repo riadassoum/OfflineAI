@@ -9,6 +9,7 @@
 
 import os
 import re
+import shutil
 import sys
 import time
 import wave
@@ -18,6 +19,8 @@ import subprocess
 
 import addonHandler
 from logHandler import log
+
+from .store import Cancelled, shortPath
 
 addonHandler.initTranslation()
 
@@ -79,6 +82,17 @@ def engine_present():
 _active_procs = set()
 _cancelled = set()
 _active_lock = threading.Lock()
+# Goes up with every Stop. Work that began under an older number must not go on:
+# between two engine runs there is no process that Stop could end.
+_generation = 0
+
+# Longer texts are generated in pieces. Windows refuses a command line of more
+# than 32767 characters, and one long run could hit the engine's time limit.
+MAX_ONE_RUN = 1500
+
+
+def generation():
+	return _generation
 
 
 def _register(proc):
@@ -94,7 +108,9 @@ def _unregister(proc):
 def cancel_all():
 	"""Terminate any running TTS subprocesses so the model does not keep running
 	in the background after a window closes."""
+	global _generation
 	with _active_lock:
+		_generation += 1
 		procs = list(_active_procs)
 	stop_playback()
 	for p in procs:
@@ -147,8 +163,60 @@ def _startupinfo():
 	return si
 
 
+def _join_wavs(parts, out_path):
+	with wave.open(out_path, "wb") as out:
+		for i, part in enumerate(parts):
+			with wave.open(part, "rb") as wf:
+				if i == 0:
+					out.setparams(wf.getparams())
+				out.writeframes(wf.readframes(wf.getnframes()))
+
+
 def synthesize(text, store_dir, lang="en", speaker_file=None,
                n_threads=None, out_path=None, use_mmap=False):
+	"""Turn `text` into a WAV file. Returns (wav_path, err). A long text is
+	generated in pieces that are joined. out_path is only written once everything
+	succeeded, so a failure never leaves an old file looking like the new one."""
+	gen = generation()
+	pieces = [text]
+	if len(text or "") > MAX_ONE_RUN:
+		pieces = split_sentences(text, max_chars=800)
+	wavs = []
+	keep = None
+	try:
+		for piece in pieces:
+			if gen != generation():
+				return None, Cancelled(_("Speech was cancelled."))
+			wav, err = _synthesize_one(
+				piece, store_dir, lang=lang, speaker_file=speaker_file,
+				n_threads=n_threads, use_mmap=use_mmap)
+			if err:
+				return None, err
+			wavs.append(wav)
+		if len(wavs) > 1:
+			fd, joined = _mktemp(".wav", "offlineAI_tts_")
+			os.close(fd)
+			wavs.append(joined)
+			_join_wavs(wavs[:-1], joined)
+		if out_path is None:
+			keep = wavs[-1]
+			return keep, None
+		shutil.copyfile(wavs[-1], out_path)
+		return out_path, None
+	except Exception as e:
+		log.error("offlineAI TTS: could not write the audio: %s" % e)
+		return None, str(e)
+	finally:
+		for w in wavs:
+			if w != keep:
+				try:
+					os.remove(w)
+				except OSError:
+					pass
+
+
+def _synthesize_one(text, store_dir, lang="en", speaker_file=None,
+                    n_threads=None, use_mmap=False):
 	"""Run llama-tts to synthesize `text` to a WAV file. Returns (wav_path, err).
 	If speaker_file is given, the output clones that voice. use_mmap=False (the
 	default) loads the model into RAM instead of memory-mapping it, which is
@@ -162,18 +230,15 @@ def synthesize(text, store_dir, lang="en", speaker_file=None,
 	if not (text or "").strip():
 		return None, _("No text to speak.")
 
-	created = False
-	if out_path is None:
-		fd, out_path = _mktemp(".wav", "offlineAI_tts_")
-		os.close(fd)
-		created = True
+	fd, out_path = _mktemp(".wav", "offlineAI_tts_")
+	os.close(fd)
 
 	cmd = [
 		TTS_EXE,
 		"-m", backbone,
 		"-mm", mmproj,
 		"-p", text,
-		"-o", out_path,
+		"-o", shortPath(out_path),
 		"--tts-lang", lang or "en",
 	]
 	if not use_mmap:
@@ -181,9 +246,16 @@ def synthesize(text, store_dir, lang="en", speaker_file=None,
 	if n_threads and n_threads > 0:
 		cmd += ["-t", str(int(n_threads))]
 	if speaker_file and os.path.isfile(speaker_file):
-		cmd += ["--tts-speaker-file", speaker_file]
+		cmd += ["--tts-speaker-file", shortPath(speaker_file)]
 
 	proc = None
+
+	def discard():
+		try:
+			os.remove(out_path)
+		except OSError:
+			pass
+
 	try:
 		# Ensure the bundled DLLs next to the exe are found.
 		env = dict(os.environ)
@@ -198,30 +270,26 @@ def synthesize(text, store_dir, lang="en", speaker_file=None,
 		except subprocess.TimeoutExpired:
 			proc.kill()
 			proc.communicate()
+			discard()
 			return None, _("Speech generation timed out.")
 	except Exception as e:
 		log.error("offlineAI TTS: subprocess failed: %s" % e)
+		discard()
 		return None, str(e)
 	finally:
 		if proc is not None:
 			_unregister(proc)
 
-	if proc in _cancelled or (proc.returncode is not None and proc.returncode < 0):
+	if proc in _cancelled:
 		_cancelled.discard(proc)
-		try:
-			if created and os.path.isfile(out_path):
-				os.remove(out_path)
-		except OSError:
-			pass
-		return None, _("Speech was cancelled.")
-	if not os.path.isfile(out_path) or os.path.getsize(out_path) < 128:
+		discard()
+		return None, Cancelled(_("Speech was cancelled."))
+	if (proc.returncode != 0 or not os.path.isfile(out_path)
+			or os.path.getsize(out_path) < 128):
 		msg = (err_b or b"").decode("utf-8", "replace")[-300:]
-		log.warning("offlineAI TTS: no audio produced: %s" % msg.strip())
-		try:
-			if created and os.path.isfile(out_path):
-				os.remove(out_path)
-		except OSError:
-			pass
+		log.warning("offlineAI TTS: no audio produced (exit code %s): %s" % (
+			proc.returncode, msg.strip()))
+		discard()
 		return None, _("No audio was produced. See the NVDA log for details.")
 	return out_path, None
 
@@ -359,12 +427,18 @@ def speak(text, store_dir, lang="en", speaker_file=None, n_threads=None,
 	def status(m):
 		if on_status:
 			on_status(m)
+	gen = generation()
 	status(_("Generating speech."))
 	wav, err = synthesize(text, store_dir, lang=lang, speaker_file=speaker_file,
 	                      n_threads=n_threads, use_mmap=use_mmap)
 	if err:
-		status(_("Speech generation failed: {e}").format(e=err))
-		return None, err
+		return None, err   # the caller announces it
+	if gen != generation():
+		try:
+			os.remove(wav)
+		except OSError:
+			pass
+		return None, Cancelled(_("Speech was cancelled."))
 	status(_("Playing."))
 	ok, perr = play_wav(wav, speed=speed, stretch_mode=stretch_mode)
 	if not keep_wav:
@@ -382,10 +456,11 @@ def speak(text, store_dir, lang="en", speaker_file=None, n_threads=None,
 
 _re = re
 
-# Split on sentence-ending punctuation (Latin + Arabic + CJK), keeping it simple
-# and robust. Falls back to chunking very long runs without terminators.
-_SENT_END = _re.compile(r"[^.!?\u061f\u06d4\u3002\uff01\uff1f\n]+"
-                        r"[.!?\u061f\u06d4\u3002\uff01\uff1f\n]*", _re.UNICODE)
+# Split after sentence-ending punctuation. A Latin or Arabic mark only ends a
+# sentence when a space follows: "3.14", "2.5.1" and "example.com" stay whole.
+# Chinese and Japanese put no space there.
+_SENT_END = _re.compile("(?<=[.!?\u061f\u06d4\u0964])(?=\\s)"
+                        "|(?<=[\u3002\uff01\uff1f])|\n+")
 
 
 def split_sentences(text, max_chars=300):
@@ -394,7 +469,7 @@ def split_sentences(text, max_chars=300):
 	text = (text or "").strip()
 	if not text:
 		return []
-	raw = [m.group(0).strip() for m in _SENT_END.finditer(text)]
+	raw = [s.strip() for s in _SENT_END.split(text)]
 	raw = [s for s in raw if s]
 	chunks = []
 	buf = ""
@@ -425,7 +500,10 @@ class DocumentReader(object):
 
 	def __init__(self, store_dir, lang="en", speaker_file=None, n_threads=None,
 	             prerender=True, on_status=None, speed=1.0, stretch_mode="smooth",
-	             use_mmap=False):
+	             use_mmap=False, on_error=None):
+		self.on_error = on_error or on_status
+		self._error = None      # the first failure
+		self._played = 0        # clips really heard
 		self.store_dir = store_dir
 		self.lang = lang
 		self.speaker_file = speaker_file
@@ -482,6 +560,8 @@ class DocumentReader(object):
 			if err:
 				# Skip a failed chunk but keep going.
 				log.warning("offlineAI reader: chunk %d failed: %s" % (idx, err))
+				if self._error is None:
+					self._error = err
 				continue
 			if not self._put((idx, wav)):
 				try:
@@ -524,13 +604,23 @@ class DocumentReader(object):
 					pass
 				break
 			self._status(_("Sentence {n} of {t}").format(n=idx + 1, t=total))
-			play_wav(wav, speed=self.speed, stretch_mode=self.stretch_mode)
+			ok, perr = play_wav(wav, speed=self.speed, stretch_mode=self.stretch_mode)
+			if ok:
+				self._played += 1
+			elif self._error is None:
+				self._error = perr
 			try:
 				os.remove(wav)
 			except OSError:
 				pass
 		self._running = False
-		if not self._stop.is_set():
+		if self._stop.is_set():
+			return
+		if self._error and not self._played:
+			# Silence followed by "Finished reading" hid every engine failure.
+			if self.on_error:
+				self.on_error(_("Speech generation failed: {e}").format(e=self._error))
+		else:
 			self._status(_("Finished reading."))
 
 	def pause(self):

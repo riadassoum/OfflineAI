@@ -197,7 +197,7 @@ class WhisperDialog(wx.Dialog):
 	def _safe(self, func, *args):
 		"""wx.CallAfter that is ignored once the window has been closed."""
 		def run():
-			if self._alive:
+			if self and self._alive:
 				func(*args)
 		wx.CallAfter(run)
 
@@ -232,10 +232,10 @@ class WhisperDialog(wx.Dialog):
 		downloader.download(self, m["url"], dest, m["name"], self._dlDone)
 
 	def _dlDone(self, ok, err):
-		if not self._alive:
-			return
 		ui.message(_("Download complete.") if ok
 		           else _("Download failed: {e}").format(e=err))
+		if not self._alive:
+			return
 		self._relabelModels()
 		self._refreshButtons()
 
@@ -279,7 +279,14 @@ class WhisperDialog(wx.Dialog):
 		paths = self._pickFiles(_("Choose one or more audio or video files"))
 		if not paths:
 			return
+		# What is on screen belongs to the previous file: it must not be saved
+		# under the name of the new one.
 		self._decodedAudio = None
+		self.segments = []
+		self._segmentMap = []
+		self.transcript.SetValue("")
+		for b in (self.saveTxt, self.saveSrt, self.saveVtt):
+			b.Enable(False)
 		if len(paths) == 1:
 			self.mediaPath = paths[0]
 			self.batchPaths = []
@@ -371,7 +378,8 @@ class WhisperDialog(wx.Dialog):
 			self._safe(self._txDone, err)
 			return
 		try:
-			audio, aerr = stt.loadAudio(mediaPath)
+			audio, aerr = stt.loadAudio(
+				mediaPath, should_stop=self._abort.is_set)
 			if audio is None:
 				raise RuntimeError(aerr or "cannot decode")
 			# Keep the decoded audio so segment playback works for every format.
@@ -387,6 +395,9 @@ class WhisperDialog(wx.Dialog):
 			self.segments = list(result) if result else []
 			self._safe(self._txDone, None)
 		except Exception as e:
+			if self._abort.is_set():
+				self._safe(self._txDone, None)
+				return
 			log.error("offlineAI transcription failed: %s" % e)
 			self._safe(self._txDone, _("Transcription error: {e}").format(
 				e=self._friendlyError(e)))
@@ -423,7 +434,10 @@ class WhisperDialog(wx.Dialog):
 			self.transcript.SetInsertionPoint(0)
 		for b in (self.saveTxt, self.saveSrt, self.saveVtt):
 			b.Enable(has)
-		if has:
+		if self._abort.is_set():
+			ui.message(_("Stopped. Only part of the recording was transcribed.")
+			           if has else _("Stopped."))
+		elif has:
 			ui.message(_("Transcription complete. Press Space or Enter in the "
 			             "transcript to play the audio for the current segment."))
 		else:
@@ -534,6 +548,17 @@ class WhisperDialog(wx.Dialog):
 		if speak:
 			ui.message(line)
 
+	@staticmethod
+	def _freeName(base, ext):
+		"""A file name that is not taken: a transcript must never replace the
+		user's own notes, or the transcript of "talk.mp3" that of "talk.wav"."""
+		out = "%s.%s" % (base, ext)
+		n = 2
+		while os.path.exists(out):
+			out = "%s (%d).%s" % (base, n, ext)
+			n += 1
+		return out
+
 	def _batchWorker(self, m, modelPath, paths, fmt, opts):
 		model, err = self._getModel(m, modelPath, opts)
 		if model is None:
@@ -549,14 +574,17 @@ class WhisperDialog(wx.Dialog):
 			self._safe(self._log, _("{i} of {t}: transcribing {n}").format(
 				i=idx, t=total, n=name))
 			try:
-				audio, aerr = stt.loadAudio(path)
+				audio, aerr = stt.loadAudio(
+					path, should_stop=self._abort.is_set)
+				if self._abort.is_set():
+					break
 				if audio is None:
 					raise RuntimeError(aerr or "cannot decode")
 				segs = model.transcribe(
 					audio, abort_callback=self._abort.is_set, **params)
 				if self._abort.is_set():
 					break
-				out = os.path.splitext(path)[0] + "." + fmt
+				out = self._freeName(os.path.splitext(path)[0], fmt)
 				stt.WRITERS[fmt](segs, out)
 				done += 1
 				self._safe(self._log, _("Saved {o}").format(o=out), False)
@@ -571,6 +599,10 @@ class WhisperDialog(wx.Dialog):
 		self._refreshButtons()
 		if err:
 			ui.message(err)
+			return
+		if self._abort.is_set():
+			self._log(_("Stopped. {d} of {t} files transcribed.").format(
+				d=done, t=total))
 			return
 		msg = _("Batch complete. {d} of {t} files transcribed. The transcripts "
 		        "are saved next to the original files; details are in the "

@@ -105,10 +105,13 @@ def getCustomModels():
 
 
 def addCustomModel(entry):
+	from . import catalog
+	entry = catalog.resolve_collision(entry, loadModelDirectory())
 	lst = getCustomModels()
 	lst = [m for m in lst if m.get("filename") != entry.get("filename")]
 	lst.append(entry)
 	store.setValue("custom_models", lst)
+	return entry
 
 
 def removeCustomModel(filename):
@@ -196,14 +199,27 @@ def addVoiceProfile(name, path):
 	setVoiceProfiles(profiles)
 
 
-def loadModelDirectory(fetch_remote=False):
+def refreshRemoteCatalog():
+	"""Download the remote catalog, if the user set one. Returns error text or
+	None. Call from a worker thread."""
+	from . import catalog
+	url = getCatalogUrl()
+	if not url:
+		catalog.save_cached_remote([])
+		return None
+	models, err = catalog.fetch_remote_models(url)
+	if err is None:
+		catalog.save_cached_remote(models)
+	return err
+
+
+def loadModelDirectory():
 	"""Load the merged catalog: bundled local + optional remote + user custom.
-	Remote fetch is opt-in (only if a catalog URL is set) and best-effort."""
+	Remote fetch is opt-in (only if a catalog URL is set) and best-effort; the
+	models it found stay in the list until the next refresh."""
 	try:
 		from . import catalog
-		url = getCatalogUrl() if fetch_remote else None
-		return catalog.build_catalog(custom_models=getCustomModels(),
-		                             remote_url=url)
+		return catalog.build_catalog(custom_models=getCustomModels())
 	except Exception as e:
 		log.error("offlineAI: catalog load failed, using bare local: %s" % e)
 		try:
@@ -237,7 +253,10 @@ def categoryLabel(cat):
 
 def _estimateTokens(text):
 	"""Token estimate for user-facing counts (real count when a model is
-	loaded, a script-aware guess otherwise)."""
+	loaded, a script-aware guess otherwise). A long text is always estimated:
+	counting megabytes exactly would freeze NVDA."""
+	if len(text or "") > 100000:
+		return inference.estimate_tokens(text)
 	return max(1, inference.count_tokens(text or ""))
 
 
@@ -517,7 +536,7 @@ class SettingsDialog(wx.Dialog):
 	def _later(self, func, *args):
 		"""wx.CallAfter that is skipped if this dialog was closed meanwhile."""
 		def run():
-			if self._alive:
+			if self and self._alive:
 				func(*args)
 		wx.CallAfter(run)
 
@@ -557,7 +576,7 @@ class SettingsDialog(wx.Dialog):
 	def onBenchmark(self, evt):
 		# Resolve a downloaded model (last-used or first available).
 		store_dir = getModelsStoreDir()
-		models = loadModelDirectory(fetch_remote=False)
+		models = loadModelDirectory()
 		last = loadLocalConfig().get("last_model_filename")
 		chosen = None
 		for m in models:
@@ -934,6 +953,9 @@ class HFSearchDialog(wx.Dialog):
 		self.result = None
 		self._repos = []
 		self._files = []
+		self._filesRepo = None   # the repository _files belongs to
+		self._alive = True
+		self.Bind(wx.EVT_WINDOW_DESTROY, self._onDestroy)
 
 		main = wx.BoxSizer(wx.VERTICAL)
 
@@ -973,6 +995,18 @@ class HFSearchDialog(wx.Dialog):
 		self.SetSizerAndFit(main)
 		self.searchCtrl.SetFocus()
 
+	def _onDestroy(self, evt):
+		if evt.GetEventObject() is self:
+			self._alive = False
+		evt.Skip()
+
+	def _safe(self, func, *args):
+		"""wx.CallAfter that is skipped if this dialog was closed meanwhile."""
+		def run():
+			if self and self._alive:
+				func(*args)
+		wx.CallAfter(run)
+
 	def onSearch(self, evt):
 		q = self.searchCtrl.GetValue().strip()
 		if not q:
@@ -985,10 +1019,14 @@ class HFSearchDialog(wx.Dialog):
 		from . import catalog
 		limit = loadSettings().get("hf_result_limit", 60)
 		repos = catalog.hf_search_repos(q, limit=limit)
-		wx.CallAfter(self._searchDone, repos)
+		self._safe(self._searchDone, repos)
 
 	def _searchDone(self, repos):
+		failed = repos is None
+		repos = repos or []
 		self._repos = repos
+		self._files = []
+		self._filesRepo = None
 		self.repoList.Set(repos if repos else [_("No results.")])
 		self.fileList.Clear()
 		self.addButton.Enable(False)
@@ -996,6 +1034,11 @@ class HFSearchDialog(wx.Dialog):
 		if repos:
 			self.repoList.SetSelection(0)
 			ui.message(_("{n} repositories found.").format(n=len(repos)))
+			# Selecting from code sends no event, so list its files explicitly.
+			self.onRepoSelected(None)
+		elif failed:
+			ui.message(_("HuggingFace could not be reached. Check your internet "
+			             "connection."))
 		else:
 			ui.message(_("No repositories found."))
 
@@ -1004,15 +1047,20 @@ class HFSearchDialog(wx.Dialog):
 		if i == wx.NOT_FOUND or not self._repos:
 			return
 		repo = self._repos[i]
+		self._files = []
+		self._filesRepo = repo
+		self.addButton.Enable(False)
 		self.fileList.Set([_("Loading...")])
 		threading.Thread(target=self._filesWorker, args=(repo,), daemon=True).start()
 
 	def _filesWorker(self, repo):
 		from . import catalog
 		files = catalog.hf_list_gguf_files(repo)
-		wx.CallAfter(self._filesDone, files)
+		self._safe(self._filesDone, repo, files)
 
-	def _filesDone(self, files):
+	def _filesDone(self, repo, files):
+		if repo != self._filesRepo:
+			return   # the user has moved on to another repository
 		# files is a list of (filename, size_bytes) tuples.
 		self._files = files
 		if files:
@@ -1077,7 +1125,7 @@ class HFSearchDialog(wx.Dialog):
 		ri = self.repoList.GetSelection()
 		if fi == wx.NOT_FOUND or ri == wx.NOT_FOUND or not self._files:
 			return
-		repo = self._repos[ri]
+		repo = self._filesRepo
 		filename, size = self._files[fi]
 		menu = wx.Menu()
 		mDl = menu.Append(wx.ID_ANY, _("Copy &download URL"))
@@ -1113,7 +1161,7 @@ class HFSearchDialog(wx.Dialog):
 		fi = self.fileList.GetSelection()
 		if ri == wx.NOT_FOUND or fi == wx.NOT_FOUND or not self._files:
 			return
-		repo = self._repos[ri]
+		repo = self._filesRepo
 		filename, size = self._files[fi]
 		ui.message(_("Verifying download link."))
 		self.addButton.Enable(False)
@@ -1124,7 +1172,7 @@ class HFSearchDialog(wx.Dialog):
 		from . import catalog
 		fmt = catalog.guess_prompt_format(repo)
 		entry, err = catalog.hf_build_entry(repo, filename, fmt, size_bytes=size)
-		wx.CallAfter(self._addDone, entry, err)
+		self._safe(self._addDone, entry, err)
 
 	def _addDone(self, entry, err):
 		if entry:
@@ -1180,11 +1228,11 @@ class CustomModelDialog(wx.Dialog):
 		main.Add(frow, 0, wx.LEFT | wx.BOTTOM, 10)
 
 		crow = wx.BoxSizer(wx.HORIZONTAL)
-		crow.Add(wx.StaticText(self, label=_("&Context window:")),
+		crow.Add(wx.StaticText(self, label=_("&Context window (0 = as in Settings):")),
 		         0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
-		self.ctxCtrl = wx.SpinCtrl(self, min=256, max=1000000, initial=4096)
+		self.ctxCtrl = wx.SpinCtrl(self, min=0, max=1000000, initial=0)
 		try:
-			self.ctxCtrl.SetName(_("Context window"))
+			self.ctxCtrl.SetName(_("Context window (0 = as in Settings)"))
 		except Exception:
 			pass
 		crow.Add(self.ctxCtrl, 0)
@@ -1284,7 +1332,7 @@ class OfflineAIDialog(wx.Dialog):
 		self.presetCombo = helper.addLabeledControl(
 			_("&Persona / preset:"), wx.Choice,
 			choices=[p["name"] for p in self._presets])
-		self.presetCombo.SetSelection(0)
+		self._selectActivePreset()
 		self.presetCombo.Bind(wx.EVT_CHOICE, self.onPresetChanged)
 
 		row = wx.BoxSizer(wx.HORIZONTAL)
@@ -1402,7 +1450,7 @@ class OfflineAIDialog(wx.Dialog):
 	def _safe(self, func, *args):
 		"""wx.CallAfter that is ignored once the window has been closed."""
 		def run():
-			if self._alive:
+			if self and self._alive:
 				func(*args)
 		wx.CallAfter(run)
 
@@ -1459,10 +1507,27 @@ class OfflineAIDialog(wx.Dialog):
 				_("Also remove {n} from your model list?").format(n=m["name"]),
 				_("Delete model"), wx.YES_NO | wx.ICON_QUESTION, self) == wx.YES:
 				removeCustomModel(m["filename"])
-				self._reloadModels(fetch_remote=False)
+				self._reloadModels()
 				return
 		self._relabelModels()
 		self._refreshDownloadButton()
+
+	def _selectActivePreset(self):
+		"""Show the preset whose prompt is in use, or "Custom..." (the last one)
+		when the user wrote their own."""
+		prompt = self.settings.get("system_prompt", "")
+		self.presetCombo.SetSelection(next(
+			(i for i, p in enumerate(self._presets) if p.get("system") == prompt),
+			len(self._presets) - 1))
+
+	def _keepOwnPrompt(self):
+		"""Arrowing through the presets applies each one. Put the user's own
+		prompt aside first, so that "Custom..." can bring it back."""
+		prompt = self.settings.get("system_prompt", "")
+		if prompt and all(p.get("system") != prompt for p in self._presets):
+			store.setValue("own_prompt", {
+				"system": prompt,
+				"temperature": self.settings.get("temperature", 0.7)})
 
 	def onPresetChanged(self, evt):
 		i = self.presetCombo.GetSelection()
@@ -1470,7 +1535,16 @@ class OfflineAIDialog(wx.Dialog):
 			return
 		preset = self._presets[i]
 		if preset.get("system") is None:
-			# "Custom..." — offer to save the current system prompt as a preset.
+			# "Custom...": back to the user's own prompt, and offer to save it
+			# as a preset.
+			own = store.getValue("own_prompt")
+			self.settings = loadSettings()
+			if isinstance(own, dict) and own.get("system") and any(
+					p.get("system") == self.settings.get("system_prompt")
+					for p in self._presets):
+				self.settings["system_prompt"] = own["system"]
+				self.settings["temperature"] = own.get("temperature", 0.7)
+				saveSettings(self.settings)
 			dlg = wx.TextEntryDialog(
 				self, _("Name this preset (uses your current system prompt and "
 				        "temperature):"), _("Save preset"))
@@ -1498,6 +1572,7 @@ class OfflineAIDialog(wx.Dialog):
 		# Apply the preset (on top of the settings as they are on disk now, so
 		# changes made in NVDA's Settings dialog are not overwritten).
 		self.settings = loadSettings()
+		self._keepOwnPrompt()
 		self.settings["system_prompt"] = preset.get("system", "")
 		if "temperature" in preset:
 			self.settings["temperature"] = preset["temperature"]
@@ -1512,15 +1587,16 @@ class OfflineAIDialog(wx.Dialog):
 			# by the engine on the next question.
 			self.settings = dlg.settings
 			saveSettings(self.settings)
+			self._selectActivePreset()
 			ui.message(_("Settings saved."))
 		elif dlg.restored:
 			# A backup was imported: show its models, presets and settings.
 			self.settings = loadSettings()
 			self.storeDir = getModelsStoreDir()
-			self._reloadModels(fetch_remote=False)
+			self._reloadModels()
 			self._presets = allPresets() + [{"name": _("Custom..."), "system": None}]
 			self.presetCombo.Set([p["name"] for p in self._presets])
-			self.presetCombo.SetSelection(0)
+			self._selectActivePreset()
 		dlg.Destroy()
 
 	def onChangeFolder(self, evt):
@@ -1534,12 +1610,17 @@ class OfflineAIDialog(wx.Dialog):
 			ui.message(_("Models folder set to {p}").format(p=self.storeDir))
 		dlg.Destroy()
 
-	def _reloadModels(self, fetch_remote=False):
+	def _reloadModels(self, models=None):
 		sel = self.modelCombo.GetSelection()
-		self.models = loadModelDirectory(fetch_remote=fetch_remote)
+		current = (self._selected() or {}).get("filename")
+		self.models = loadModelDirectory() if models is None else models
 		self.modelCombo.Set([self._label(m) for m in self.models])
 		if self.models:
-			self.modelCombo.SetSelection(min(max(sel, 0), len(self.models) - 1))
+			# Stay on the same model, wherever it is in the list now.
+			self.modelCombo.SetSelection(next(
+				(i for i, m in enumerate(self.models)
+				 if m["filename"] == current),
+				min(max(sel, 0), len(self.models) - 1)))
 		self._refreshDownloadButton()
 
 	def onAddCustom(self, evt):
@@ -1550,8 +1631,8 @@ class OfflineAIDialog(wx.Dialog):
 			if not v:
 				ui.message(_("That model entry was not valid."))
 			else:
-				addCustomModel(v)
-				self._reloadModels(fetch_remote=False)
+				v = addCustomModel(v)
+				self._reloadModels()
 				# Select the newly added model.
 				for i, m in enumerate(self.models):
 					if m["filename"] == v["filename"]:
@@ -1564,10 +1645,10 @@ class OfflineAIDialog(wx.Dialog):
 	def onHFSearch(self, evt):
 		dlg = HFSearchDialog(self)
 		if dlg.ShowModal() == wx.ID_OK and dlg.result:
-			addCustomModel(dlg.result)
-			self._reloadModels(fetch_remote=False)
+			added = addCustomModel(dlg.result)
+			self._reloadModels()
 			for i, m in enumerate(self.models):
-				if m["filename"] == dlg.result["filename"]:
+				if m["filename"] == added["filename"]:
 					self.modelCombo.SetSelection(i)
 					self.onModelChanged(None)
 					break
@@ -1575,35 +1656,32 @@ class OfflineAIDialog(wx.Dialog):
 		dlg.Destroy()
 
 	def onRefreshCatalog(self, evt):
-		url = getCatalogUrl()
-		if not url:
-			# Let the user set a catalog URL now.
-			dlg = wx.TextEntryDialog(
-				self, _("Enter a catalog URL (direct link to a models JSON), "
-				        "or leave blank to use only the built-in list:"),
-				_("Catalog URL"), value="")
-			if dlg.ShowModal() == wx.ID_OK:
-				setCatalogUrl(dlg.GetValue().strip())
-			dlg.Destroy()
-			url = getCatalogUrl()
+		# Always asked, with the current address filled in: a mistyped one could
+		# never be corrected otherwise.
+		dlg = wx.TextEntryDialog(
+			self, _("Enter a catalog URL (direct link to a models JSON), "
+			        "or leave blank to use only the built-in list:"),
+			_("Catalog URL"), value=getCatalogUrl() or "")
+		ok = dlg.ShowModal() == wx.ID_OK
+		if ok:
+			setCatalogUrl(dlg.GetValue().strip())
+		dlg.Destroy()
+		if not ok:
+			return
 		self.refreshButton.Enable(False)
 		ui.message(_("Refreshing catalog."))
 		threading.Thread(target=self._refreshWorker, daemon=True).start()
 
 	def _refreshWorker(self):
-		models = loadModelDirectory(fetch_remote=True)
-		wx.CallAfter(self._refreshDone, models)
+		err = refreshRemoteCatalog()
+		self._safe(self._refreshDone, loadModelDirectory(), err)
 
-	def _refreshDone(self, models):
-		if not self._alive:
-			return
-		sel = self.modelCombo.GetSelection()
-		self.models = models
-		self.modelCombo.Set([self._label(m) for m in self.models])
-		if self.models:
-			self.modelCombo.SetSelection(min(max(sel, 0), len(self.models) - 1))
-		self._refreshDownloadButton()
+	def _refreshDone(self, models, err):
+		self._reloadModels(models)
 		self.refreshButton.Enable(True)
+		if err:
+			ui.message(_("The catalog could not be refreshed: {e}").format(e=err))
+			return
 		ui.message(_("Catalog refreshed. {n} models available.").format(
 			n=len(self.models)))
 
@@ -1621,10 +1699,10 @@ class OfflineAIDialog(wx.Dialog):
 		downloader.download(self, m["url"], dest, m["name"], self._dlDone)
 
 	def _dlDone(self, ok, err):
-		if not self._alive:
-			return
 		ui.message(_("Download complete.") if ok
 		           else _("Download failed: {e}").format(e=err))
+		if not self._alive:
+			return
 		self._relabelModels()
 		self._refreshDownloadButton()
 
@@ -1736,6 +1814,7 @@ class OfflineAIDialog(wx.Dialog):
 							contextLabel or "the attached document", text))
 			hist = inference.fit_history(
 				system, histmod.messages_to_history(messages), query, reserve)
+			anyShown = False
 			tfilt = think_filter.ThinkFilter(
 				mode=settings.get("think_mode", "hide"),
 				cue_text=_("[Reasoning done] "))
@@ -1748,25 +1827,28 @@ class OfflineAIDialog(wx.Dialog):
 				ntok += 1
 				shown = tfilt.feed(piece)
 				if shown:
+					anyShown = anyShown or bool(shown.strip())
 					if live:
 						self._safe(self._appendStream, shown)
 					else:
 						collected.append(shown)
 			tail = tfilt.flush()
 			if tail:
+				anyShown = anyShown or bool(tail.strip())
 				if live:
 					self._safe(self._appendStream, tail)
 				else:
 					collected.append(tail)
 			elapsed = time.time() - started
 			tps = (ntok / elapsed) if elapsed > 0 else 0
+			if tfilt.in_think and not anyShown and not self._stopFlag.is_set():
+				notice = _("The model used its whole answer limit for reasoning. "
+				           "Raise \"Max answer tokens\" in Settings.")
 			if live:
 				self._safe(self._genDoneStream, tps, notice)
 			else:
 				text = "".join(collected).strip()
-				self._safe(self._genDone,
-				           text or _("(The model returned an empty response.)"),
-				           False, tps, notice)
+				self._safe(self._genDone, text, False, tps, notice)
 		except inference.ContextOverflow:
 			self._safe(self._genDone, _(
 				"The question, together with its attached context, is longer "
@@ -1783,6 +1865,7 @@ class OfflineAIDialog(wx.Dialog):
 	def _appendStream(self, piece):
 		# First token has arrived — silence the heartbeat.
 		self._stopHeartbeat()
+		self._streamBuf.append(piece)
 		# Append without moving the caret away from where the user is reading:
 		# only follow the end of the text if the caret is already there.
 		pos = self.answerEdit.GetInsertionPoint()
@@ -1829,7 +1912,7 @@ class OfflineAIDialog(wx.Dialog):
 		self.sendButton.Enable(True)
 		self.stopButton.Enable(False)
 		# The filtered text was already streamed into the box; only handle empty.
-		answer = self.answerEdit.GetValue().strip()
+		answer = "".join(self._streamBuf).strip()
 		if not answer:
 			self.answerEdit.SetValue(_("(The model returned an empty response.)"))
 		elif self.settings.get("format_tables", True):
@@ -1868,6 +1951,8 @@ class OfflineAIDialog(wx.Dialog):
 		if not isError and self.settings.get("format_tables", True):
 			from . import tables
 			text = tables.format_tables(text)
+		answer = text
+		text = text or _("(The model returned an empty response.)")
 		# Preserve the caret position across the full-text replace where possible.
 		try:
 			prev = self.answerEdit.GetInsertionPoint()
@@ -1881,7 +1966,7 @@ class OfflineAIDialog(wx.Dialog):
 		except Exception:
 			pass
 		if not isError:
-			self._recordExchange(text)
+			self._recordExchange(answer)
 			self._announceDone(tps, notice)
 		else:
 			# Errors must be heard, not just written into the answer box.
@@ -1904,6 +1989,9 @@ class OfflineAIDialog(wx.Dialog):
 			log.error("offlineAI: autosave failed: %s" % e)
 
 	def onNewChat(self, evt):
+		if self._generating:
+			ui.message(_("Wait for the current answer to finish first."))
+			return
 		from . import history as histmod
 		self.messages = []
 		self.sessionId = histmod.new_session_id()
@@ -1986,6 +2074,9 @@ class OfflineAIDialog(wx.Dialog):
 		ui.message(_("Context cleared."))
 
 	def onHistory(self, evt):
+		if self._generating:
+			ui.message(_("Wait for the current answer to finish first."))
+			return
 		from . import history as histmod
 		sessions = histmod.list_sessions()
 		if not sessions:
@@ -1994,8 +2085,16 @@ class OfflineAIDialog(wx.Dialog):
 		dlg = HistoryDialog(self, sessions)
 		if dlg.ShowModal() == wx.ID_OK and dlg.selectedId:
 			if dlg.action == "delete":
-				histmod.delete_session(dlg.selectedId)
-				ui.message(_("Chat deleted."))
+				if not histmod.delete_session(dlg.selectedId):
+					ui.message(_("The chat could not be deleted."))
+				else:
+					if dlg.selectedId == self.sessionId:
+						# It is the open chat: forget it here too, or the next
+						# answer would save all of it again.
+						self.messages = []
+						self.sessionId = histmod.new_session_id()
+						self.answerEdit.SetValue("")
+					ui.message(_("Chat deleted."))
 			else:
 				s = histmod.load_session(dlg.selectedId)
 				if s:
@@ -2220,7 +2319,7 @@ class TTSDialog(wx.Dialog):
 
 	def _safe(self, func, *args):
 		def run():
-			if self._alive:
+			if self and self._alive:
 				func(*args)
 		wx.CallAfter(run)
 
@@ -2230,7 +2329,7 @@ class TTSDialog(wx.Dialog):
 		ready = have and engine and not self._busy
 		self.speakButton.Enable(ready)
 		self.saveButton.Enable(ready)
-		self.readButton.Enable(have and engine)
+		self.readButton.Enable(ready)
 		if have:
 			self.dlButton.Hide()
 		else:
@@ -2345,6 +2444,9 @@ class TTSDialog(wx.Dialog):
 		if self._busy:
 			ui.message(_("Already generating speech."))
 			return
+		if self._reader and self._reader.is_running():
+			ui.message(_("Already reading."))
+			return
 		self._busy = True
 		self._refreshState()
 		self.stopReadButton.Enable(True)
@@ -2446,7 +2548,7 @@ class TTSDialog(wx.Dialog):
 				n_threads=nthreads, out_path=out_path,
 				use_mmap=settings.get("use_mmap", True))
 			if err:
-				self._safe(ui.message, _("Failed: {e}").format(e=err))
+				self._sayError(err)
 			else:
 				self._safe(ui.message, _("Saved {n}").format(
 					n=os.path.basename(out_path)))
@@ -2458,8 +2560,12 @@ class TTSDialog(wx.Dialog):
 				use_mmap=settings.get("use_mmap", True),
 				on_status=lambda m: self._safe(ui.message, m))
 			if err:
-				self._safe(ui.message, _("Failed: {e}").format(e=err))
+				self._sayError(err)
 		self._safe(self._speakDone)
+
+	def _sayError(self, err):
+		if not isinstance(err, store.Cancelled):
+			self._safe(ui.message, _("Failed: {e}").format(e=err))
 
 	def _speakDone(self):
 		self._busy = False
@@ -2475,21 +2581,22 @@ class TTSDialog(wx.Dialog):
 		backbone_dest = os.path.join(store, self.tts.TTS_MODEL["backbone"])
 		mmproj_dest = os.path.join(store, self.tts.TTS_MODEL["mmproj"])
 
+		# The download goes on when this window is closed, second part included.
+		def refresh():
+			if self._alive:
+				self._refreshState()
+
 		def afterMmproj(ok, err):
-			if not self._alive:
-				return
 			if ok:
 				ui.message(_("Voice model ready."))
 			else:
 				ui.message(_("Model download failed: {e}").format(e=err))
-			self._refreshState()
+			refresh()
 
 		def afterBackbone(ok, err):
-			if not self._alive:
-				return
 			if not ok:
 				ui.message(_("Model download failed: {e}").format(e=err))
-				self._refreshState()
+				refresh()
 				return
 			if os.path.isfile(mmproj_dest):
 				afterMmproj(True, None)
@@ -2512,16 +2619,13 @@ class TTSDialog(wx.Dialog):
 		# does not keep running after the window closes.
 		self._alive = False
 		try:
-			if getattr(self, "_reader", None):
+			if self._reader and self._reader.is_running():
 				self._reader.stop()
 		except Exception:
 			pass
 		try:
-			self.tts.cancel_all()
-		except Exception:
-			pass
-		try:
-			clearWorkTemp()
+			if self._busy:
+				self.tts.cancel_all()
 		except Exception:
 			pass
 		TTSDialog._instance = None
@@ -2561,6 +2665,14 @@ class PdfOcrDialog(wx.Dialog):
 	per-page navigation. Each processed page's text is cached; navigating to a
 	page shows its text, or an empty box with a note if not yet processed."""
 
+	_open = set()   # windows that are open now
+
+	@classmethod
+	def stopAll(cls):
+		"""Stop page ranges too, not only the page being read at the moment."""
+		for d in list(cls._open):
+			d._stopRequested = True
+
 	def __init__(self, parent, pdf_path, page_count, storeDirProvider):
 		super(PdfOcrDialog, self).__init__(
 			parent, title=_("OCR a PDF"))
@@ -2576,6 +2688,7 @@ class PdfOcrDialog(wx.Dialog):
 		self.currentPage = 1
 		self._busy = False
 		self._cancelled = False
+		self._stopRequested = False
 		self._alive = True
 		settings = loadSettings()
 		self.job = ocr.PdfOcrJob(
@@ -2664,6 +2777,7 @@ class PdfOcrDialog(wx.Dialog):
 		main.Add(helper.sizer, border=gui.guiHelper.BORDER_FOR_DIALOGS, flag=wx.ALL)
 		self.SetSizerAndFit(main)
 		self._showPage(1)
+		PdfOcrDialog._open.add(self)
 
 	def _langHint(self):
 		i = self.langHint.GetSelection()
@@ -2673,7 +2787,7 @@ class PdfOcrDialog(wx.Dialog):
 
 	def _safe(self, func, *args):
 		def run():
-			if self._alive:
+			if self and self._alive:
 				func(*args)
 		wx.CallAfter(run)
 
@@ -2733,12 +2847,18 @@ class PdfOcrDialog(wx.Dialog):
 		ui.message(_("Reading page {n}.").format(n=page))
 		threading.Thread(target=self._pageWorker, args=(page,), daemon=True).start()
 
+	def _shouldStop(self):
+		return self._cancelled or self._stopRequested
+
 	def _pageWorker(self, page):
-		text, err = self.job.process_page(page)
+		text, err = self.job.process_page(page, should_stop=self._shouldStop)
 		self._safe(self._pageDone, page, text, err)
 
 	def _pageDone(self, page, text, err):
 		self._setBusy(False)
+		if isinstance(err, store.Cancelled):
+			ui.message(_("Stopped."))
+			return
 		if err:
 			ui.message(_("Failed: {e}").format(e=err))
 			return
@@ -2766,7 +2886,7 @@ class PdfOcrDialog(wx.Dialog):
 		for page in range(first, last + 1):
 			if self._cancelled or self._stopRequested:
 				break
-			text, err = self.job.process_page(page)
+			text, err = self.job.process_page(page, should_stop=self._shouldStop)
 			if self._cancelled or self._stopRequested:
 				break
 			done += 1
@@ -2805,13 +2925,10 @@ class PdfOcrDialog(wx.Dialog):
 		# model is not left running after the window closes.
 		self._alive = False
 		self._cancelled = True
+		PdfOcrDialog._open.discard(self)
 		try:
-			from . import ocr
-			ocr.cancel_all()
-		except Exception:
-			pass
-		try:
-			clearWorkTemp()
+			if self._busy:
+				self.ocr.cancel_all()
 		except Exception:
 			pass
 		self.Destroy()
@@ -2916,7 +3033,7 @@ class OCRDialog(wx.Dialog):
 
 	def _safe(self, func, *args):
 		def run():
-			if self._alive:
+			if self and self._alive:
 				func(*args)
 		wx.CallAfter(run)
 
@@ -3033,7 +3150,7 @@ class OCRDialog(wx.Dialog):
 			return
 		dlg = wx.FileDialog(
 			self, _("Choose an image"),
-			wildcard=(_("Images") + "|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;"
+			wildcard=(_("Images") + "|*.png;*.jpg;*.jpeg;*.bmp;*.gif;"
 			          "*.tif;*.tiff|" + _("All files") + "|*.*"),
 			style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST)
 		path = None
@@ -3064,7 +3181,9 @@ class OCRDialog(wx.Dialog):
 	def _workDone(self, text, err):
 		self._busy = False
 		self._refreshState()
-		if err:
+		if isinstance(err, store.Cancelled):
+			ui.message(_("Stopped."))
+		elif err:
 			ui.message(_("Failed: {e}").format(e=err))
 		else:
 			self._showResult(text)
@@ -3089,19 +3208,20 @@ class OCRDialog(wx.Dialog):
 		backbone_dest = os.path.join(store, self.ocr.OCR_MODEL["backbone"])
 		mmproj_dest = os.path.join(store, self.ocr.OCR_MODEL["mmproj"])
 
+		# The download goes on when this window is closed, second part included.
+		def refresh():
+			if self._alive:
+				self._refreshState()
+
 		def afterMmproj(ok, err):
-			if not self._alive:
-				return
 			ui.message(_("OCR model ready.") if ok
 			           else _("Download failed: {e}").format(e=err))
-			self._refreshState()
+			refresh()
 
 		def afterBackbone(ok, err):
-			if not self._alive:
-				return
 			if not ok:
 				ui.message(_("Download failed: {e}").format(e=err))
-				self._refreshState()
+				refresh()
 				return
 			if os.path.isfile(mmproj_dest):
 				afterMmproj(True, None)
@@ -3122,12 +3242,13 @@ class OCRDialog(wx.Dialog):
 		# Terminate any running OCR subprocess so the model does not keep
 		# running in the background after the window is closed.
 		self._alive = False
+		# PDF windows belong to this one and are destroyed with it without being
+		# told: close them properly, or their page range would go on unseen.
+		for d in list(PdfOcrDialog._open):
+			d.onClosePdf()
 		try:
-			self.ocr.cancel_all()
-		except Exception:
-			pass
-		try:
-			clearWorkTemp()
+			if self._busy:
+				self.ocr.cancel_all()
 		except Exception:
 			pass
 		OCRDialog._instance = None
@@ -3165,14 +3286,17 @@ class CommandPaletteDialog(wx.Dialog):
 		         0, wx.ALL, 8)
 		self.search = wx.TextCtrl(self, style=wx.TE_PROCESS_ENTER)
 		self.search.Bind(wx.EVT_TEXT, self.onType)
-		self.search.Bind(wx.EVT_TEXT_ENTER, self.onEnter)
 		self.search.Bind(wx.EVT_KEY_DOWN, self.onKey)
+		# There are no buttons here, so Escape and Enter have to be handled for
+		# the whole window.
+		self.Bind(wx.EVT_CHAR_HOOK, self.onCharHook)
 		try:
 			self.search.SetName(_("Filter commands"))
 		except Exception:
 			pass
 		main.Add(self.search, 0, wx.EXPAND | wx.ALL, 8)
 
+		main.Add(wx.StaticText(self, label=_("&Commands:")), 0, wx.LEFT, 8)
 		self.listBox = wx.ListBox(self, size=(420, 260),
 		                          choices=[a[0] for a in self._filtered])
 		self.listBox.Bind(wx.EVT_LISTBOX_DCLICK, self.onEnter)
@@ -3182,7 +3306,15 @@ class CommandPaletteDialog(wx.Dialog):
 
 		self.SetSizerAndFit(main)
 		self.search.SetFocus()
-		self.EscapeId = wx.ID_CANCEL
+
+	def onCharHook(self, evt):
+		key = evt.GetKeyCode()
+		if key == wx.WXK_ESCAPE:
+			self.Close()
+		elif key in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+			self.onEnter(None)
+		else:
+			evt.Skip()
 
 	def onType(self, evt):
 		q = self.search.GetValue().strip().lower()
@@ -3470,6 +3602,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			if self._selReader:
 				self._selReader.stop()
 			from . import tts, ocr
+			PdfOcrDialog.stopAll()
 			tts.cancel_all()
 			ocr.cancel_all()
 		except Exception as e:
@@ -3517,7 +3650,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			speed=settings.get("tts_speed", 1.0),
 			stretch_mode=settings.get("tts_stretch", "smooth"),
 			use_mmap=settings.get("use_mmap", True),
-			on_status=None)
+			on_status=None,
+			on_error=lambda m: wx.CallAfter(ui.message, m))
 		ui.message(_("Speaking selection in {language}.").format(
 			language=langs.displayName(lang)))
 		self._selReader.start(text)
@@ -3561,6 +3695,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				os.remove(path)
 			except OSError:
 				pass
+		if isinstance(err, store.Cancelled):
+			return   # the Stop command has said so already
 		if err:
 			wx.CallAfter(ui.message, _("Failed: {e}").format(e=err))
 		else:
@@ -3585,7 +3721,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def _pickImage(self, title):
 		dlg = wx.FileDialog(
 			gui.mainFrame, title,
-			wildcard=(_("Images") + "|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;"
+			wildcard=(_("Images") + "|*.png;*.jpg;*.jpeg;*.bmp;*.gif;"
 			          "*.tif;*.tiff|" + _("All files") + "|*.*"),
 			style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST)
 		gui.mainFrame.prePopup()
@@ -3596,6 +3732,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	@script(description=_("Offline AI: OCR an image file"), gesture=None)
 	def script_ocrFile(self, gesture):
+		# A dialog opened inside a script stops NVDA's core until it closes: the
+		# file dialog was silent. Open it after the script has ended.
+		wx.CallAfter(self._ocrFile)
+
+	def _ocrFile(self):
 		if not self._ocrReady():
 			return
 		path = self._pickImage(_("Choose an image to read"))
@@ -3608,6 +3749,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	@script(description=_("Offline AI: describe an image file"), gesture=None)
 	def script_describeFile(self, gesture):
+		wx.CallAfter(self._describeFile)
+
+	def _describeFile(self):
 		if not self._ocrReady():
 			return
 		path = self._pickImage(_("Choose an image to describe"))
@@ -3759,7 +3903,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		storeDir = getModelsStoreDir()
 		last = loadLocalConfig().get("last_model_filename")
 		first = None
-		for m in loadModelDirectory(fetch_remote=False):
+		for m in loadModelDirectory():
 			path = modelPath(m, storeDir)
 			if os.path.isfile(path):
 				if last and m["filename"] == last:
@@ -3782,7 +3926,6 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if not m:
 			ui.message(_("No downloaded model found. Open Offline AI and download one first."))
 			return
-		self._quickStop.clear()
 		ui.message(_("{a}. Working.").format(a=actionName))
 		threading.Thread(target=self._quickWorker,
 		                 args=(instruction, text, m, path, actionName, chunked),
@@ -3792,6 +3935,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if not inference.try_acquire_busy():
 			wx.CallAfter(ui.message, _("Offline AI is busy. Please wait."))
 			return
+		# Each job has its own flag: starting another one used to cancel a Stop
+		# that the first had not noticed yet.
+		stop = self._quickStop = threading.Event()
 		try:
 			settings = loadSettings()
 			ok, err = inference.load_model(path, settings, context=m.get("context"))
@@ -3818,13 +3964,15 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			results = []
 			total = len(chunks)
 			for i, chunk in enumerate(chunks, 1):
-				if self._quickStop.is_set():
+				if stop.is_set():
 					break
 				if total > 1:
 					wx.CallAfter(ui.message, _("Part {i} of {n}.").format(i=i, n=total))
 				result, err = inference.generate(
 					fmt, chunk, instruction, settings, think_mode=think,
-					max_tokens=limit, should_stop=self._quickStop.is_set)
+					max_tokens=limit, should_stop=stop.is_set)
+				if stop.is_set():
+					break
 				if err == "context":
 					wx.CallAfter(ui.message, _(
 						"The text is too long for this model's context window. "
@@ -3835,8 +3983,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					return
 				if result:
 					results.append(result)
-			if self._quickStop.is_set() and not results:
-				return
+			if stop.is_set():
+				return   # never present half a result as if it were the whole
 			final = "\n\n".join(results).strip()
 			if not final:
 				wx.CallAfter(ui.message, _("The model returned nothing."))
@@ -4039,15 +4187,31 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		# Stop everything that could outlive the add-on: recording, child
 		# processes, playback, and the loaded model.
 		self._quickStop.set()
-		try:
-			from . import dictation, tts, ocr
-			dictation.DictationController.get().shutdown()
+
+		def stopReader():
 			if self._selReader:
 				self._selReader.stop()
+
+		def stopDictation():
+			from . import dictation
+			dictation.DictationController.get().shutdown()
+
+		def stopEngines():
+			from . import tts, ocr
 			tts.cancel_all()
 			ocr.cancel_all()
-		except Exception as e:
-			log.warning("offlineAI: shutdown cleanup failed: %s" % e)
+
+		def stopDownloads():
+			from . import downloader
+			downloader.cancel_all()
+
+		# One by one: a failure in one must not leave the others running.
+		for step in (stopReader, PdfOcrDialog.stopAll, stopEngines,
+		             stopDownloads, stopDictation):
+			try:
+				step()
+			except Exception as e:
+				log.warning("offlineAI: shutdown cleanup failed: %s" % e)
 		for cls in (OfflineAIDialog, TTSDialog, OCRDialog):
 			try:
 				if cls._instance is not None:

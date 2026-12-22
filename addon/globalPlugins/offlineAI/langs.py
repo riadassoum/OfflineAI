@@ -41,6 +41,11 @@ LANGUAGES = {
 	"yue": "Cantonese", "zh": "Chinese",
 }
 
+# Languages NVDA is translated into that Whisper does not know. They are valid
+# translation targets, so prompts need their names and not the bare code.
+_EXTRA_NAMES = {"an": "Aragonese", "ckb": "Central Kurdish", "ga": "Irish",
+                "kmr": "Northern Kurdish", "ku": "Kurdish", "ky": "Kyrgyz"}
+
 # NVDA/Windows locale codes that differ from the codes above.
 _ALIASES = {"nb": "no", "iw": "he", "in": "id", "jv": "jw", "fil": "tl",
             "ckb": "ku", "kmr": "ku"}
@@ -67,7 +72,7 @@ def englishName(code):
 	"""Name used inside prompts. Unknown codes are returned unchanged so a user
 	can type any language name by hand in the config."""
 	c = normalize(code)
-	return LANGUAGES.get(c) or (code or "")
+	return LANGUAGES.get(c) or _EXTRA_NAMES.get(c) or (code or "")
 
 
 def displayName(code):
@@ -80,7 +85,7 @@ def displayName(code):
 	except Exception:
 		name = None
 	if not name or name == c:
-		name = LANGUAGES.get(c, code)
+		name = LANGUAGES.get(c) or _EXTRA_NAMES.get(c, code)
 	return name
 
 

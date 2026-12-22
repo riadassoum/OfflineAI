@@ -54,6 +54,8 @@ class DictationController(object):
 		self._jobs = queue.Queue()
 		self._worker = None
 		self._pending = 0
+		self._workerLock = threading.Lock()
+		self._abort = threading.Event()      # set while the add-on is unloading
 		self._cueVolume = 60
 		self._cueMute = False
 		self._on_status = None
@@ -101,9 +103,14 @@ class DictationController(object):
 		self._closeStream()
 		self.recording = False
 		self._frames = []
-		with self._modelLock:
-			self._model = None
-			self._loaded_key = None
+		# Never wait for a transcription to end: NVDA would hang on exit.
+		self._abort.set()
+		if self._modelLock.acquire(timeout=2):
+			try:
+				self._model = None
+				self._loaded_key = None
+			finally:
+				self._modelLock.release()
 
 	def _closeStream(self):
 		st, self._stream = self._stream, None
@@ -135,6 +142,7 @@ class DictationController(object):
 			return
 		self._frames = []
 		self._nframes = 0
+		self._abort.clear()
 		limit = WHISPER_SAMPLE_RATE * MAX_SECONDS
 
 		def callback(indata, frames, time_info, status):
@@ -200,31 +208,40 @@ class DictationController(object):
 		except Exception:
 			options["origin_hwnd"] = None
 		self._beep([(880, 40), (440, 40)])
-		self._pending += 1
+		with self._workerLock:
+			self._pending += 1
 		if self._pending > 1:
 			self._say(_("Transcribing dictation. {n} notes waiting.").format(
 				n=self._pending))
 		else:
 			self._say(_("Transcribing dictation."))
-		self._jobs.put((audio, model_path, options))
-		if self._worker is None or not self._worker.is_alive():
-			self._worker = threading.Thread(target=self._drain, daemon=True,
-			                                name="offlineAI-dictation")
-			self._worker.start()
+		with self._workerLock:
+			self._jobs.put((audio, model_path, options))
+			if self._worker is None:
+				self._worker = threading.Thread(target=self._drain, daemon=True,
+				                                name="offlineAI-dictation")
+				self._worker.start()
 
 	def _drain(self):
 		"""Transcribe queued recordings one after another, in order."""
 		while True:
-			try:
-				audio, model_path, options = self._jobs.get(timeout=0.5)
-			except queue.Empty:
-				return
+			# Under the lock, so a note queued while this worker is finishing is
+			# either taken here or starts a new worker, never left behind.
+			with self._workerLock:
+				try:
+					audio, model_path, options = self._jobs.get_nowait()
+				except queue.Empty:
+					self._worker = None
+					return
+			if self._abort.is_set():
+				continue
 			try:
 				self._transcribe(audio, model_path, options)
 			except Exception as e:
 				log.error("offlineAI dictation: job failed: %s" % e)
 			finally:
-				self._pending = max(0, self._pending - 1)
+				with self._workerLock:
+					self._pending = max(0, self._pending - 1)
 
 	def _transcribe(self, audio, model_path, options):
 		import numpy as np
@@ -235,6 +252,7 @@ class DictationController(object):
 				[audio, np.zeros(MIN_SAMPLES - audio.size, dtype="float32")])
 		params = stt.decodeParams(options.get("language") or "auto", False)
 		params["single_segment"] = False
+		params["abort_callback"] = self._abort.is_set
 		# Whisper always analyses a full 30-second window, which is why a
 		# two-second note used to take as long as a thirty-second one. Shrinking
 		# the window to the real length (plus a margin) makes short notes several
@@ -251,12 +269,14 @@ class DictationController(object):
 				try:
 					segments = model.transcribe(audio, **params)
 				except Exception as e:
-					if not audio_ctx:
+					if not audio_ctx or self._abort.is_set():
 						raise
 					log.warning("offlineAI dictation: fast mode failed (%s); "
 					            "retrying normally" % e)
 					params["audio_ctx"] = 0
 					segments = model.transcribe(audio, **params)
+			if self._abort.is_set():
+				return
 			text = " ".join(s.text.strip() for s in segments).strip()
 		except Exception as e:
 			log.error("offlineAI dictation: transcription failed: %s" % e)

@@ -9,6 +9,7 @@
 import os
 import sys
 import time
+import random
 import threading
 
 import addonHandler
@@ -32,7 +33,7 @@ _unload_pending = False
 STOP_TOKENS = ["<|im_end|>", "<|eot_id|>", "<|end_of_text|>", "<|end|>",
                "<end_of_turn>", "</s>", "<|user|>"]
 
-PROMPT_FORMATS = ("auto", "chatml", "llama3", "phi3", "gemma", "mistral")
+PROMPT_FORMATS = ("auto", "chatml", "llama3", "phi3", "gemma", "mistral", "llama2")
 
 
 class ContextOverflow(Exception):
@@ -235,6 +236,18 @@ def buildPrompt(fmt, userText, system, history=None):
 		uu = (system + "\n\n" + userText) if (system and first) else userText
 		out += "[INST] " + uu + " [/INST]"
 		return out
+	if fmt == "llama2":
+		# Llama 2 chat, also used by AceGPT.
+		out = ""
+		first = True
+		for u, a in history + [(userText, None)]:
+			if system and first:
+				u = "<<SYS>>\n" + system + "\n<</SYS>>\n\n" + u
+			first = False
+			out += "[INST] " + u + " [/INST]"
+			if a is not None:
+				out += " " + a + " </s><s>"
+		return out
 	# default: chatml (Qwen, SmolLM2, EuroLLM, ...)
 	out = ("<|im_start|>system\n" + system + "<|im_end|>\n") if system else ""
 	for u, a in history:
@@ -281,9 +294,32 @@ def _sampling(settings):
 		repeat_penalty=float(settings.get("repeat_penalty", 1.1)),
 	)
 	seed = int(settings.get("seed", -1))
-	if seed >= 0:
-		params["seed"] = seed
+	# The engine's own "random" default is the same number after every load, so
+	# the first answer kept repeating; draw a really random one instead.
+	params["seed"] = seed if seed >= 0 else random.randrange(2 ** 31 - 1)
 	return params
+
+
+def _mergeSystem(messages):
+	"""For models without a system role (Gemma 2): put the system text at the
+	start of the first question."""
+	if len(messages) > 1 and messages[0]["role"] == "system":
+		first = dict(messages[1])
+		first["content"] = messages[0]["content"] + "\n\n" + first["content"]
+		return [first] + messages[2:]
+	return messages
+
+
+def _templateOpensThinking(llm):
+	"""True when the model's own chat template ends the prompt with <think>, so
+	that the answer begins in the middle of the reasoning with no opening tag."""
+	try:
+		t = (llm.metadata or {}).get("tokenizer.chat_template") or ""
+	except Exception:
+		return False
+	pos = t.rfind("add_generation_prompt")
+	tail = t[pos:] if pos != -1 else ""
+	return "<think>" in tail and "</think>" not in tail
 
 
 def stream(fmt, userText, system, history, settings, max_tokens=None,
@@ -325,9 +361,21 @@ def stream(fmt, userText, system, history, settings, max_tokens=None,
 	try:
 		if use_chat:
 			try:
-				it = llm.create_chat_completion(
-					messages=_messages(userText, system, history), stream=True,
-					stop=STOP_TOKENS, **params)
+				msgs = _messages(userText, system, history)
+				try:
+					it = llm.create_chat_completion(
+						messages=msgs, stream=True, stop=STOP_TOKENS, **params)
+				except Exception as e:
+					merged = _mergeSystem(msgs)
+					if merged is msgs:
+						raise
+					log.info("offlineAI: chat template refused a system role "
+					         "(%s); merging it into the question" % e)
+					it = llm.create_chat_completion(
+						messages=merged, stream=True, stop=STOP_TOKENS, **params)
+				if _templateOpensThinking(llm):
+					yielded = True
+					yield "<think>"
 				for chunk in it:
 					if should_stop and should_stop():
 						break
@@ -369,8 +417,11 @@ def generate(fmt, userText, system, settings, think_mode="hide",
 		from . import think_filter
 		tf = think_filter.ThinkFilter(mode=think_mode, cue_text=_("[Reasoning done] "))
 		raw = tf.feed(raw) + tf.flush()
-	except Exception:
-		pass
+		if tf.in_think and not raw.strip() and not (should_stop and should_stop()):
+			return None, _("The model used its whole answer limit for reasoning. "
+			               "Raise \"Max answer tokens\" in Settings.")
+	except Exception as e:
+		log.warning("offlineAI: could not filter the reasoning: %s" % e)
 	return raw.strip(), None
 
 
@@ -419,7 +470,7 @@ def benchmark(n_tokens=30):
 	global _last_used
 	llm = _llm
 	if llm is None:
-		return None, "no model loaded"
+		return None, _("No downloaded model found. Download one first.")
 	prompt = ("Write a short paragraph about the importance of accessibility "
 	          "in modern software design.")
 	try:
@@ -458,7 +509,12 @@ def unload(force=False):
 	between the busy check and closing the native model.
 	"""
 	global _unload_pending
-	with _lock:
+	# A forced unload runs on NVDA's main thread while it exits, and _lock is held
+	# for as long as a model takes to load: do not wait for that.
+	if not _lock.acquire(timeout=1 if force else -1):
+		_unload_pending = True
+		return False
+	try:
 		if not _busy.acquire(blocking=False):
 			if force:
 				_unload_pending = True
@@ -468,6 +524,8 @@ def unload(force=False):
 			_unload_pending = False
 		finally:
 			_busy.release()
+	finally:
+		_lock.release()
 	return True
 
 

@@ -13,6 +13,7 @@
 
 import os
 import json
+import time
 import threading
 
 import globalVars
@@ -22,6 +23,12 @@ ADDON_DIR = os.path.dirname(__file__)
 LEGACY_CONFIG_JSON = os.path.join(ADDON_DIR, "offlineAI_config.json")
 
 _lock = threading.RLock()
+
+
+class Cancelled(str):
+	"""Error text of a task the user stopped on purpose. Callers check for it so
+	that a deliberate Stop is not announced as a failure."""
+
 
 DEFAULT_SETTINGS = {
 	"temperature": 0.7,
@@ -126,19 +133,49 @@ def _write(path, cfg):
 	tmp = path + ".tmp"
 	with open(tmp, "w", encoding="utf-8") as f:
 		json.dump(cfg, f, ensure_ascii=False, indent=2)
+		f.flush()
+		os.fsync(f.fileno())
 	os.replace(tmp, path)
+
+
+def readJsonFile(path):
+	"""Read a user data file. Returns None if it does not exist.
+
+	A damaged file is set aside as <name>.corrupt-<time>, so the next save cannot
+	destroy what could still be rescued from it. A file that is only locked for a
+	moment (antivirus, a sync program) is retried and then raises OSError: the
+	caller must not save over data it could not read."""
+	for attempt in range(4):
+		try:
+			with open(path, "r", encoding="utf-8") as f:
+				return json.load(f)
+		except FileNotFoundError:
+			return None
+		except ValueError as e:   # bad JSON or bad UTF-8
+			aside = "%s.corrupt-%d" % (path, int(time.time()))
+			log.error("offlineAI: %s is damaged (%s); keeping it as %s" % (
+				path, e, aside))
+			os.replace(path, aside)
+			return None
+		except OSError:
+			if attempt == 3:
+				raise
+			time.sleep(0.05)
+
+
+def _loadForUpdate():
+	"""The saved config, for changing and saving again. Raises OSError when it
+	exists but cannot be read."""
+	_migrateLegacy()
+	data = readJsonFile(configPath())
+	return data if isinstance(data, dict) else {}
 
 
 def loadLocalConfig():
 	with _lock:
-		_migrateLegacy()
 		try:
-			with open(configPath(), "r", encoding="utf-8") as f:
-				data = json.load(f)
-			return data if isinstance(data, dict) else {}
-		except FileNotFoundError:
-			return {}
-		except Exception as e:
+			return _loadForUpdate()
+		except OSError as e:
 			log.warning("offlineAI: config unreadable, using defaults: %s" % e)
 			return {}
 
@@ -162,7 +199,11 @@ def loadSettings():
 
 def saveSettings(s):
 	with _lock:
-		cfg = loadLocalConfig()
+		try:
+			cfg = _loadForUpdate()
+		except OSError as e:
+			log.error("offlineAI: settings not saved, config is locked: %s" % e)
+			return
 		cfg["settings"] = s
 		saveLocalConfig(cfg)
 
@@ -172,7 +213,17 @@ def updateSettings(**changes):
 	with _lock:
 		s = loadSettings()
 		s.update(changes)
-		saveSettings(s)
+		try:
+			cfg = _loadForUpdate()
+		except OSError as e:
+			log.error("offlineAI: settings not saved, config is locked: %s" % e)
+			return s
+		saved = cfg.get("settings")
+		if not isinstance(saved, dict):
+			saved = {}
+		saved.update(changes)
+		cfg["settings"] = saved
+		saveLocalConfig(cfg)
 		return s
 
 
@@ -182,9 +233,35 @@ def getValue(key, default=None):
 
 def setValue(key, value):
 	with _lock:
-		cfg = loadLocalConfig()
+		try:
+			cfg = _loadForUpdate()
+		except OSError as e:
+			log.error("offlineAI: %s not saved, config is locked: %s" % (key, e))
+			return
 		cfg[key] = value
 		saveLocalConfig(cfg)
+
+
+def shortPath(path):
+	"""An all-ASCII way to write an existing path, for the bundled engine programs
+	that cannot open a file when its path contains, say, Arabic letters. Returns
+	the path unchanged when that is not needed or not possible."""
+	if not path or path.isascii():
+		return path
+	try:
+		import ctypes
+		from ctypes import wintypes
+		fn = ctypes.WinDLL("kernel32", use_last_error=True).GetShortPathNameW
+		fn.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+		fn.restype = wintypes.DWORD
+		size = fn(path, None, 0)
+		if size:
+			buf = ctypes.create_unicode_buffer(size)
+			if fn(path, buf, size) and buf.value.isascii():
+				return buf.value
+	except Exception as e:
+		log.warning("offlineAI: no short path for a file: %s" % e)
+	return path
 
 
 # --- model store (outside the add-on, survives updates) ---------------------

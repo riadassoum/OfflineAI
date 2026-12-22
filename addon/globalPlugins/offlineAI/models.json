@@ -366,7 +366,7 @@
       "url": "https://huggingface.co/bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf",
       "size": "~1.1 GB",
       "ram": "~3 GB",
-      "prompt_format": "chatml",
+      "prompt_format": "auto",
       "family": "DeepSeek",
       "category": "Reasoning"
     },
@@ -376,7 +376,7 @@
       "url": "https://huggingface.co/bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-1.5B-Q8_0.gguf",
       "size": "~1.9 GB",
       "ram": "~3.5 GB",
-      "prompt_format": "chatml",
+      "prompt_format": "auto",
       "family": "DeepSeek",
       "category": "Reasoning"
     },
@@ -386,7 +386,7 @@
       "url": "https://huggingface.co/bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf",
       "size": "~4.7 GB",
       "ram": "~8 GB",
-      "prompt_format": "chatml",
+      "prompt_format": "auto",
       "family": "DeepSeek",
       "category": "Reasoning"
     },
@@ -396,7 +396,7 @@
       "url": "https://huggingface.co/bartowski/DeepSeek-R1-Distill-Llama-8B-GGUF/resolve/main/DeepSeek-R1-Distill-Llama-8B-Q4_K_M.gguf",
       "size": "~4.9 GB",
       "ram": "~9 GB",
-      "prompt_format": "llama3",
+      "prompt_format": "auto",
       "family": "DeepSeek",
       "category": "Reasoning"
     },
@@ -406,7 +406,7 @@
       "url": "https://huggingface.co/bartowski/DeepSeek-R1-Distill-Qwen-14B-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf",
       "size": "~9 GB",
       "ram": "~14 GB",
-      "prompt_format": "chatml",
+      "prompt_format": "auto",
       "family": "DeepSeek",
       "category": "Reasoning"
     },
@@ -466,7 +466,7 @@
       "url": "https://huggingface.co/HeshamHaroon/AceGPT-7B-chat-GGUF/resolve/main/acegpt-7b-chat.Q4_K_M.gguf",
       "size": "~4.1 GB",
       "ram": "~8 GB",
-      "prompt_format": "llama3",
+      "prompt_format": "llama2",
       "family": "AceGPT",
       "category": "Arabic"
     },
@@ -476,7 +476,7 @@
       "url": "https://huggingface.co/Omartificial-Intelligence-Space/ALLaM-7B-Instruct-preview-Q4_K_M-GGUF/resolve/main/allam-7b-instruct-preview-q4_k_m.gguf",
       "size": "~4.7 GB",
       "ram": "~8 GB",
-      "prompt_format": "chatml",
+      "prompt_format": "auto",
       "family": "ALLaM",
       "category": "Arabic"
     },

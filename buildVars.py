@@ -26,10 +26,10 @@ Translate, summarise, proofread or explain any selected text with a keystroke, i
 All engines are bundled and run on the CPU. Models are downloaded on demand and stored outside the add-on, so they survive updates.
 Open it from the NVDA Tools menu, or assign keys in Input Gestures under the Offline AI category."""),
 	# version
-	addon_version="1.0.2",
+	addon_version="1.0.3",
 	# Brief changelog for this version
 	# Translators: what's new content for the add-on version to be shown in the add-on store
-	addon_changelog=_("""Arabic interface and documentation. Fixed long-text punctuation loss, safe model cleanup and deletion, and backup validation. Updated build dependencies."""),
+	addon_changelog=_("""Safer downloads, settings and chat history, correct formats for reasoning and Arabic models, and fixes for file dialogs, Stop and the Quick Launcher."""),
 	# Author(s)
 	addon_author="Riad Assoum",
 	# URL for the add-on documentation support

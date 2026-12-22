@@ -3,8 +3,13 @@
 
 import os
 import sys
+import shutil
+import subprocess
 
+import addonHandler
 from logHandler import log
+
+addonHandler.initTranslation()
 
 ADDON_DIR = os.path.dirname(__file__)
 LIB_DIR = os.path.join(ADDON_DIR, "lib")
@@ -30,6 +35,11 @@ def importWhisper():
 def newModel(Model, path, n_threads):
 	"""Create a Whisper model that uses the user's thread count (pywhispercpp
 	defaults to only 4 threads) and never prints to a console NVDA doesn't have."""
+	with open(path, "rb") as f:
+		if f.read(4) != b"lmgg":
+			# Handing a damaged file to the native engine could take NVDA down.
+			raise RuntimeError(_("the model file is damaged; delete it and "
+			                     "download it again"))
 	return Model(path, n_threads=int(n_threads), print_progress=False,
 	             print_realtime=False, print_timestamps=False)
 
@@ -44,20 +54,53 @@ def decodeParams(language, translate=False):
 	}
 
 
-def loadAudio(path, Model=None):
+def _undecodable():
+	return _("the file could not be decoded; it may be damaged or contain no "
+	         "sound")
+
+
+def _decodeWithFfmpeg(path, should_stop=None):
+	"""Decode any media file through FFmpeg, without a console window popping up
+	and taking the focus, and without a temporary file."""
+	import numpy as np
+	exe = shutil.which("ffmpeg")
+	if exe is None:
+		return None, "FFMPEG not found"
+	proc = subprocess.Popen(
+		[exe, "-nostdin", "-v", "error", "-i", path, "-vn", "-ac", "1",
+		 "-ar", str(WHISPER_RATE), "-f", "s16le", "-"],
+		stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+		creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+	while True:
+		try:
+			out, err = proc.communicate(timeout=0.3)
+			break
+		except subprocess.TimeoutExpired:
+			if should_stop and should_stop():
+				proc.kill()
+				proc.communicate()
+				return None, _("Stopped.")
+	if proc.returncode != 0 or not out:
+		log.warning("offlineAI: ffmpeg failed for %s: %s" % (
+			path, (err or b"").decode("utf-8", "replace")[-400:]))
+		return None, _undecodable()
+	out = out[:len(out) - len(out) % 2]
+	return np.frombuffer(out, dtype=np.int16).astype(np.float32) / 32768.0, None
+
+
+def loadAudio(path, should_stop=None):
 	"""Decode any supported file to a 16 kHz mono float32 numpy array.
 	Returns (array, None) or (None, error_text). MP3/FLAC/OGG/WAV are decoded by
 	the bundled miniaudio; everything else goes through FFmpeg if installed."""
 	from . import audio_decode
-	arr, err = audio_decode.decode_to_array(path)
+	arr, _err = audio_decode.decode_to_array(path)
 	if arr is not None:
 		return arr, None
-	if Model is None:
-		Model, ierr = importWhisper()
-		if Model is None:
-			return None, ierr
+	if audio_decode.can_decode_natively(path) and shutil.which("ffmpeg") is None:
+		# FFmpeg is not what this file is missing, so do not ask for it.
+		return None, _undecodable()
 	try:
-		return Model._load_audio(path), None
+		return _decodeWithFfmpeg(path, should_stop)
 	except Exception as e:
 		return None, str(e)
 

@@ -5,10 +5,12 @@
 # progress dialog (percent, size, speed, elapsed, remaining, cancel).
 
 import os
+import json
 import time
 import threading
 import urllib.request
 import urllib.error
+import re
 
 import wx
 import ui
@@ -16,6 +18,23 @@ import addonHandler
 from logHandler import log
 
 addonHandler.initTranslation()
+
+
+# Destination files being written right now -> their progress dialog.
+_active = {}
+_activeLock = threading.Lock()
+
+
+def _key(dest):
+	return os.path.normcase(os.path.abspath(dest))
+
+
+def cancel_all():
+	"""Stop every running download (the partial files are kept)."""
+	with _activeLock:
+		dialogs = list(_active.values())
+	for dlg in dialogs:
+		dlg.cancelled = True
 
 
 def fmtSize(nbytes):
@@ -116,18 +135,73 @@ def head_size(url, timeout=15):
 
 def download(parent, url, dest, model_name, on_done):
 	"""Start a download with a progress dialog. Calls on_done(ok, err) on the
-	main thread when finished. Returns the progress dialog."""
-	dlg = DownloadProgressDialog(parent, model_name)
+	main thread when finished. Returns the progress dialog, or None if the same
+	file is being downloaded already: two downloads writing one file would mix
+	their data into a corrupt model."""
+	key = _key(dest)
+	with _activeLock:
+		running = _active.get(key)
+	if running is not None:
+		try:
+			running.Raise()
+		except RuntimeError:
+			pass
+		wx.CallAfter(on_done, False, _("this file is already being downloaded"))
+		return None
+	# The dialog belongs to NVDA's main window, not to the window it was started
+	# from: closing that one used to leave the download running with no window
+	# and no way to cancel it.
+	import gui
+	dlg = DownloadProgressDialog(gui.mainFrame, model_name)
+	with _activeLock:
+		_active[key] = dlg
 	dlg.Show()
-	t = threading.Thread(target=_worker, args=(url, dest, dlg, on_done),
-	                     daemon=True)
-	t.daemon = True
-	t.start()
+	threading.Thread(target=_worker, args=(url, dest, dlg, on_done),
+	                 daemon=True).start()
 	return dlg
 
 
 class _Cancelled(Exception):
 	pass
+
+
+def _readMeta(tmp):
+	"""What the partial file is a part of: {"url", "etag", "total"}."""
+	try:
+		with open(tmp + ".meta", "r", encoding="utf-8") as f:
+			meta = json.load(f)
+		return meta if isinstance(meta, dict) else {}
+	except (OSError, ValueError):
+		return {}
+
+
+def _writeMeta(tmp, url, etag, total):
+	try:
+		with open(tmp + ".meta", "w", encoding="utf-8") as f:
+			json.dump({"url": url, "etag": etag, "total": total}, f)
+	except OSError as e:
+		log.warning("offlineAI: cannot write download details: %s" % e)
+
+
+def _removeQuietly(path):
+	try:
+		os.remove(path)
+	except OSError:
+		pass
+
+
+def _open(url, have=0):
+	headers = {"User-Agent": "offlineAI"}
+	if have > 0:
+		headers["Range"] = "bytes=%d-" % have
+	return urllib.request.urlopen(
+		urllib.request.Request(url, headers=headers), timeout=30)
+
+
+def _rangeOf(resp):
+	"""(start, total) of a 206 answer, or (None, 0)."""
+	m = re.match(r"bytes (\d+)-\d+/(\d+)", resp.headers.get("Content-Range") or "")
+	return (int(m.group(1)), int(m.group(2))) if m else (None, 0)
 
 
 def _worker(url, dest, dlg, on_done):
@@ -145,21 +219,30 @@ def _worker(url, dest, dlg, on_done):
 		if d and not os.path.isdir(d):
 			os.makedirs(d)
 		have = os.path.getsize(tmp) if os.path.isfile(tmp) else 0
-		headers = {"User-Agent": "offlineAI"}
-		if have > 0:
-			headers["Range"] = "bytes=%d-" % have
-		req = urllib.request.Request(url, headers=headers)
+		meta = _readMeta(tmp)
+		if have > 0 and meta.get("url") not in (None, url):
+			# The partial file came from another address with the same file name.
+			have = 0
 		try:
-			resp = urllib.request.urlopen(req, timeout=30)
+			resp = _open(url, have)
 		except urllib.error.HTTPError as e:
 			if e.code == 416 and have > 0:
 				# The partial file is stale or already complete: start again.
-				os.remove(tmp)
 				have = 0
-				resp = urllib.request.urlopen(urllib.request.Request(
-					url, headers={"User-Agent": "offlineAI"}), timeout=30)
+				resp = _open(url)
 			else:
 				raise
+		if have > 0 and getattr(resp, "status", 200) == 206:
+			start_at, whole = _rangeOf(resp)
+			etag = resp.headers.get("ETag")
+			if (start_at != have
+					or (meta.get("total") and meta["total"] != whole)
+					or (meta.get("etag") and etag and meta["etag"] != etag)):
+				# The file on the server has changed: joining the two halves
+				# would give a corrupt model that looks complete.
+				resp.close()
+				have = 0
+				resp = _open(url)
 		with resp:
 			resumed = have > 0 and getattr(resp, "status", 200) == 206
 			if not resumed:
@@ -167,6 +250,7 @@ def _worker(url, dest, dlg, on_done):
 			length = int(resp.headers.get("Content-Length", 0) or 0)
 			total = (have + length) if length > 0 else 0
 			done = have
+			_writeMeta(tmp, url, resp.headers.get("ETag"), total)
 			session = 0
 			chunk = 1024 * 256
 			with open(tmp, "ab" if resumed else "wb") as f:
@@ -197,7 +281,12 @@ def _worker(url, dest, dlg, on_done):
 			raise IOError(_("the connection was interrupted at {p} percent; "
 			                "press Download again to resume").format(
 				p=int(done * 100 / total)))
+		if total > 0 and os.path.getsize(tmp) != total:
+			_removeQuietly(tmp)
+			raise IOError(_("the downloaded file has the wrong size; please "
+			                "download it again"))
 		os.replace(tmp, dest)
+		_removeQuietly(tmp + ".meta")
 		wx.CallAfter(_finish, dlg, on_done, True, None)
 	except _Cancelled:
 		# Keep the partial file: pressing Download again resumes from it
@@ -213,6 +302,9 @@ def _worker(url, dest, dlg, on_done):
 	except Exception as e:
 		log.warning("offlineAI download failed: %s" % e)
 		wx.CallAfter(_finish, dlg, on_done, False, str(e))
+	finally:
+		with _activeLock:
+			_active.pop(_key(dest), None)
 
 
 def _finish(dlg, on_done, ok, err):

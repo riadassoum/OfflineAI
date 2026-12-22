@@ -6,13 +6,18 @@
 
 import os
 import json
+import threading
 import time
 
 import globalVars
 import addonHandler
 from logHandler import log
 
+from . import store
+
 addonHandler.initTranslation()
+
+_lock = threading.RLock()
 
 
 def _historyPath():
@@ -26,16 +31,22 @@ def _historyPath():
 	return os.path.join(d, "chat_history.json")
 
 
-def _load_all():
-	p = _historyPath()
-	try:
-		with open(p, "r", encoding="utf-8") as f:
-			data = json.load(f)
-		if isinstance(data, dict) and isinstance(data.get("sessions"), list):
-			return data["sessions"]
-	except Exception:
-		pass
+def _load_for_update():
+	"""All saved sessions. Raises OSError if the file exists but cannot be read,
+	so that a save never replaces chats it did not see."""
+	data = store.readJsonFile(_historyPath())
+	if isinstance(data, dict) and isinstance(data.get("sessions"), list):
+		return [s for s in data["sessions"] if isinstance(s, dict)]
 	return []
+
+
+def _load_all():
+	with _lock:
+		try:
+			return _load_for_update()
+		except OSError as e:
+			log.warning("offlineAI: chat history unreadable: %s" % e)
+			return []
 
 
 def _save_all(sessions):
@@ -44,6 +55,8 @@ def _save_all(sessions):
 		tmp = p + ".tmp"
 		with open(tmp, "w", encoding="utf-8") as f:
 			json.dump({"sessions": sessions}, f, ensure_ascii=False, indent=1)
+			f.flush()
+			os.fsync(f.fileno())
 		os.replace(tmp, p)
 		return True
 	except Exception as e:
@@ -89,7 +102,12 @@ def new_session_id():
 def save_session(session_id, messages, title=None, model=None):
 	"""Create or update a session with the given messages list
 	(list of {"role","text"})."""
-	sessions = _load_all()
+	with _lock:
+		return _save_session(session_id, messages, title, model)
+
+
+def _save_session(session_id, messages, title, model):
+	sessions = _load_for_update()
 	found = None
 	for s in sessions:
 		if s.get("id") == session_id:
@@ -113,8 +131,14 @@ def save_session(session_id, messages, title=None, model=None):
 
 
 def delete_session(session_id):
-	sessions = [s for s in _load_all() if s.get("id") != session_id]
-	_save_all(sessions)
+	"""Delete a saved chat. Returns True when it is really gone from disk."""
+	with _lock:
+		try:
+			sessions = [s for s in _load_for_update() if s.get("id") != session_id]
+		except OSError as e:
+			log.error("offlineAI: chat not deleted, history is locked: %s" % e)
+			return False
+		return _save_all(sessions)
 
 
 def export_session(session, path, as_markdown=False):

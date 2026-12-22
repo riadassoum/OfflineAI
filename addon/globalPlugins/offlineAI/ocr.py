@@ -12,6 +12,8 @@ import subprocess
 import addonHandler
 from logHandler import log
 
+from .store import Cancelled, shortPath
+
 addonHandler.initTranslation()
 
 ADDON_DIR = os.path.dirname(__file__)
@@ -162,6 +164,10 @@ def _startupinfo():
 		return None
 
 
+# Formats the vision engine opens by itself.
+NATIVE_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp")
+
+
 def _downscale_png(src_path, max_long_side=1600):
 	"""If the image's long side exceeds max_long_side, write a downscaled copy and
 	return its path; otherwise return src_path unchanged. Uses pypdfium2's bitmap
@@ -172,14 +178,15 @@ def _downscale_png(src_path, max_long_side=1600):
 		import wx
 		img = wx.Image(src_path)
 		if not img.IsOk():
-			return src_path, False
+			return (src_path, False) if src_path.lower().endswith(
+				NATIVE_IMAGE_EXTS) else (None, False)
 		w, h = img.GetWidth(), img.GetHeight()
 		long_side = max(w, h)
-		native = src_path.lower().endswith((".png", ".jpg", ".jpeg", ".bmp"))
+		native = src_path.lower().endswith(NATIVE_IMAGE_EXTS)
 		if long_side <= max_long_side and native:
 			return src_path, False
 		if long_side <= max_long_side:
-			# Formats the vision engine cannot open itself (GIF, WebP, TIFF):
+			# Formats the vision engine cannot open itself (GIF, TIFF):
 			# re-save as PNG without resizing.
 			fd, out = _mktemp(".png", "offlineAI_rs_")
 			os.close(fd)
@@ -202,7 +209,7 @@ def capture_screen(region=None):
 	Windows GDI. region is an optional (left, top, width, height).
 	Returns (path, err)."""
 	if not sys.platform.startswith("win"):
-		return None, "screen capture is only available on Windows"
+		return None, _("Screen capture is only available on Windows.")
 	try:
 		import ctypes
 		from ctypes import wintypes
@@ -237,7 +244,7 @@ def capture_screen(region=None):
 			width = user32.GetSystemMetrics(78)  # SM_CXVIRTUALSCREEN
 			height = user32.GetSystemMetrics(79) # SM_CYVIRTUALSCREEN
 		if width <= 0 or height <= 0:
-			return None, "empty screen area"
+			return None, _("There is no screen to capture.")
 
 		class BITMAPINFOHEADER(ctypes.Structure):
 			_fields_ = [
@@ -278,7 +285,7 @@ def capture_screen(region=None):
 			gdi32.DeleteDC(mem_dc)
 			user32.ReleaseDC(None, screen_dc)
 		if not got:
-			return None, "could not read the screen"
+			return None, _("The screen could not be read.")
 		return _write_png(buffer.raw, width, height, row_stride), None
 	except Exception as e:
 		log.error("offlineAI OCR: screen capture failed: %s" % e)
@@ -382,6 +389,9 @@ def run_vision(image_path, store_dir, prompt, n_threads=None, timeout=1200,
 	scaled_path, scaled_is_temp = (image_path, False)
 	if max_long_side:
 		scaled_path, scaled_is_temp = _downscale_png(image_path, max_long_side)
+		if scaled_path is None:
+			return None, _("This image format is not supported. Convert the image "
+			               "to PNG or JPEG first.")
 
 	# Default to using all logical CPUs when the caller didn't specify.
 	if not n_threads or n_threads <= 0:
@@ -392,7 +402,7 @@ def run_vision(image_path, store_dir, prompt, n_threads=None, timeout=1200,
 		MTMD_EXE,
 		"-m", backbone,
 		"--mmproj", mmproj,
-		"--image", scaled_path,
+		"--image", shortPath(scaled_path),
 		"-p", prompt,
 		"-t", str(int(n_threads)),
 		"-n", str(int(n_predict)),
@@ -432,9 +442,9 @@ def run_vision(image_path, store_dir, prompt, n_threads=None, timeout=1200,
 				pass
 
 	# If the process was terminated (window closed), report cancellation.
-	if proc in _cancelled or (proc.returncode is not None and proc.returncode < 0):
+	if proc in _cancelled:
 		_cancelled.discard(proc)
-		return None, _("OCR was cancelled.")
+		return None, Cancelled(_("OCR was cancelled."))
 
 	out = (out_b or b"").decode("utf-8", "replace").strip()
 	if not out:
@@ -444,7 +454,7 @@ def run_vision(image_path, store_dir, prompt, n_threads=None, timeout=1200,
 	return out, None
 
 
-IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff")
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff")
 
 
 def grab_clipboard_image():
@@ -455,7 +465,7 @@ def grab_clipboard_image():
 	try:
 		import wx
 	except Exception:
-		return None, False, "clipboard access unavailable"
+		return None, False, _("Could not open the clipboard.")
 	try:
 		if not wx.TheClipboard.Open():
 			return None, False, _("Could not open the clipboard.")
@@ -508,7 +518,7 @@ class PdfOcrJob(object):
 	def get_text(self, page):
 		return self.results.get(page)
 
-	def process_page(self, page):
+	def process_page(self, page, should_stop=None):
 		"""Render + OCR a single page. Returns (text, err) and caches it."""
 		if self.is_done(page):
 			return self.results[page], None
@@ -521,6 +531,8 @@ class PdfOcrJob(object):
 			return None, _("Could not render page.")
 		_pno, png = pages[0]
 		try:
+			if should_stop and should_stop():
+				return None, Cancelled(_("OCR was cancelled."))
 			# The render already capped resolution, so skip the extra downscale.
 			text, err = run_vision(
 				png, self.store_dir, ocr_prompt_for(self.lang_hint),

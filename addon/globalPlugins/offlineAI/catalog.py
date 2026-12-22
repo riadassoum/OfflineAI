@@ -10,7 +10,10 @@
 # a bad or hostile manifest can never crash the add-on or inject junk entries.
 
 import os
+import re
 import json
+import hashlib
+import urllib.parse
 import urllib.request
 
 import addonHandler
@@ -22,7 +25,7 @@ ADDON_DIR = os.path.dirname(__file__)
 LOCAL_MODELS_JSON = os.path.join(ADDON_DIR, "models.json")
 
 # "auto" = use the chat template stored inside the GGUF file itself.
-VALID_FORMATS = {"auto", "chatml", "llama3", "phi3", "gemma", "mistral"}
+VALID_FORMATS = {"auto", "chatml", "llama3", "phi3", "gemma", "mistral", "llama2"}
 
 # A conservative default remote endpoint. Empty by default so nothing is fetched
 # unless the user opts in via settings (set "catalog_url" in config).
@@ -112,45 +115,91 @@ def load_local_models():
 		return []
 
 
+def _remote_cache_path():
+	from . import store
+	return os.path.join(store.configDir(), "remote_catalog.json")
+
+
+def load_cached_remote():
+	"""The remote models seen at the last successful refresh. Without this they
+	vanished when the chat window closed, and quick actions could not find a
+	model that had been downloaded from a remote catalog."""
+	try:
+		with open(_remote_cache_path(), "r", encoding="utf-8") as f:
+			models = json.load(f)
+		return [v for v in map(validate_model, models) if v]
+	except Exception:
+		return []
+
+
+def save_cached_remote(models):
+	try:
+		p = _remote_cache_path()
+		with open(p + ".tmp", "w", encoding="utf-8") as f:
+			json.dump(models, f, ensure_ascii=False, indent=1)
+		os.replace(p + ".tmp", p)
+	except OSError as e:
+		log.warning("offlineAI: cannot keep the remote catalog: %s" % e)
+
+
 def fetch_remote_models(url, timeout=8):
-	"""Best-effort remote fetch. Returns a list (possibly empty). Never raises."""
+	"""Fetch a remote catalog. Returns (models, error_text). Never raises."""
 	url = _valid_url(url)
 	if not url:
-		return []
+		return [], _("the catalog URL is not valid")
 	try:
 		req = urllib.request.Request(url, headers={"User-Agent": "offlineAI"})
 		with urllib.request.urlopen(req, timeout=timeout) as resp:
 			raw = resp.read(2 * 1024 * 1024)  # cap at 2 MB
 		data = json.loads(raw.decode("utf-8", "replace"))
-		models = data.get("models", []) if isinstance(data, dict) else []
+		models = data.get("models") if isinstance(data, dict) else None
+		if not isinstance(models, list):
+			return [], _("the file is not a model catalog")
 		out = []
 		for m in models:
 			v = validate_model(m)
 			if v:
 				out.append(v)
-		return out
+		return out, None
 	except Exception as e:
 		log.warning("offlineAI: remote catalog fetch failed: %s" % e)
-		return []
+		return [], str(e)
 
 
 def merge_models(*lists):
-	"""Merge model lists, de-duplicating by filename (first wins)."""
-	seen = set()
+	"""Merge model lists, de-duplicating by filename. The first one wins, except
+	that a model file the user pointed to on their own disk replaces a catalog
+	entry of the same name: it is already there, so nothing needs downloading."""
+	seen = {}
 	out = []
 	for lst in lists:
 		for m in lst:
 			key = m.get("filename")
 			if key and key not in seen:
-				seen.add(key)
+				seen[key] = len(out)
 				out.append(m)
+			elif key and m.get("local_path"):
+				out[seen[key]] = m
 	return out
 
 
-def build_catalog(custom_models=None, remote_url=None):
+def resolve_collision(entry, existing):
+	"""Different repositories often use the same file name. Give the new entry a
+	name of its own then, or both would share one file on disk."""
+	if entry.get("local_path"):
+		return entry
+	for m in existing:
+		if m.get("filename") == entry["filename"] and m.get("url") != entry["url"]:
+			stem, ext = os.path.splitext(entry["filename"])
+			tag = hashlib.sha1(entry["url"].encode("utf-8")).hexdigest()[:8]
+			return dict(entry, filename="%s-%s%s" % (stem[:200], tag, ext))
+	return entry
+
+
+def build_catalog(custom_models=None):
 	"""Assemble the full catalog: local + remote (if any) + custom."""
 	local = load_local_models()
-	remote = fetch_remote_models(remote_url) if remote_url else []
+	remote = load_cached_remote()
 	custom = []
 	for m in (custom_models or []):
 		v = validate_model(m)
@@ -168,13 +217,12 @@ HF_API = "https://huggingface.co/api/models"
 
 def hf_search_repos(query, limit=60):
 	"""Search HuggingFace for GGUF model repositories matching a query.
-	Returns a list of repo ids. Pages through the API to satisfy limits above
-	the API's per-request maximum. Never raises."""
+	Returns a list of repo ids, or None when HuggingFace could not be reached.
+	Pages through the API to satisfy limits above its per-request maximum."""
 	q = _clean_str(query, 200)
 	if not q:
 		return []
 	try:
-		import urllib.parse
 		want = max(1, int(limit))
 		out = []
 		fetched = 0
@@ -204,7 +252,10 @@ def hf_search_repos(query, limit=60):
 		return out
 	except Exception as e:
 		log.warning("offlineAI: HF search failed: %s" % e)
-		return []
+		return None
+
+
+_SHARD = re.compile(r"-\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
 
 
 def hf_list_gguf_files(repo_id):
@@ -214,7 +265,6 @@ def hf_list_gguf_files(repo_id):
 	if not rid or ".." in rid:
 		return []
 	try:
-		import urllib.parse
 		url = HF_API + "/" + urllib.parse.quote(rid) + "?blobs=true"
 		req = urllib.request.Request(url, headers={"User-Agent": "offlineAI"})
 		with urllib.request.urlopen(req, timeout=20) as resp:
@@ -222,8 +272,10 @@ def hf_list_gguf_files(repo_id):
 		files = []
 		for s in data.get("siblings", []):
 			fn = s.get("rfilename", "")
-			# Only top-level single-file GGUFs (skip sharded subfolder parts).
-			if fn.endswith(".gguf") and "/" not in fn:
+			# Only complete chat models: one part of a split model cannot be
+			# loaded, and an "mmproj" file is only the vision half of one.
+			if (fn.endswith(".gguf") and "/" not in fn
+					and not _SHARD.search(fn) and "mmproj" not in fn.lower()):
 				size = s.get("size")
 				files.append((fn, size if isinstance(size, int) else None))
 		files.sort(key=lambda x: x[0])
@@ -251,7 +303,8 @@ def hf_build_entry(repo_id, filename, prompt_format="chatml", size_bytes=None):
 	fn = _valid_filename(filename)
 	if not rid or not fn or ".." in rid:
 		return None, _("invalid repository or file name")
-	url = "https://huggingface.co/%s/resolve/main/%s" % (rid, fn)
+	url = "https://huggingface.co/%s/resolve/main/%s" % (
+		urllib.parse.quote(rid), urllib.parse.quote(fn))
 	# Verify the link resolves (HEAD).
 	try:
 		req = urllib.request.Request(url, method="HEAD",
@@ -283,6 +336,10 @@ def hf_build_entry(repo_id, filename, prompt_format="chatml", size_bytes=None):
 def guess_prompt_format(repo_id):
 	"""Best-effort prompt format guess from the repo name."""
 	r = (repo_id or "").lower()
+	if "deepseek" in r:
+		# DeepSeek's distilled models keep DeepSeek's own prompt format whatever
+		# model they were made from; the file contains it.
+		return "auto"
 	if "llama-3" in r or "llama3" in r or "llama_3" in r:
 		return "llama3"
 	if "phi-3" in r or "phi3" in r or "phi_3" in r:
@@ -291,7 +348,7 @@ def guess_prompt_format(repo_id):
 		return "gemma"
 	if "mistral" in r or "mixtral" in r or "nemo" in r:
 		return "mistral"
-	if "qwen" in r or "smollm" in r or "deepseek" in r or "eurollm" in r:
+	if "qwen" in r or "smollm" in r or "eurollm" in r:
 		return "chatml"
 	# Anything else: let the engine use the template shipped in the file, which
 	# is right for every model instead of a guess that is wrong for many.
